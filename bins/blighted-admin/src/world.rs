@@ -10,7 +10,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use nw_common::config::ConfigError;
 use nw_content::client_build::load_client_build;
 use nw_content::ids::{gatherable_ids, vitals_ids};
-use nw_content::item_catalog::ItemCatalog;
+use nw_content::item_catalog::{CatalogItem, ItemCatalog};
 use nw_content::layout::{ContentLayout, LayoutError, content_dir};
 use nw_content::progression::Progression;
 use nw_content::{ContainerError, ContentBundle, Tables};
@@ -238,6 +238,8 @@ pub struct WorldLayer {
     places: Vec<Place>,
     /// Every item a game master can give, for the gear page.
     items: ItemCatalog,
+    /// Validated low-tier raw resources for the IGW market rule selector.
+    market_resources: Vec<CatalogItem>,
 }
 
 impl WorldLayer {
@@ -289,6 +291,7 @@ impl WorldLayer {
             progression: Progression::default(),
             places: Vec::new(),
             items: ItemCatalog::default(),
+            market_resources: Vec::new(),
         }
     }
 
@@ -302,13 +305,21 @@ impl WorldLayer {
             load_client_build(&config.client_build_config).map_err(WorldLayerError::ClientBuild)?;
         let layout = ContentLayout::open(content_dir(), &build)?;
         let world = WorldFile::load(&layout, &config.level)?;
-        let (names, progression, places, items) = {
+        let (names, progression, places, items, market_resources) = {
             let bundle = ContentBundle::load(&layout)?;
+            let items = ItemCatalog::from_tables(&bundle.tables, &bundle.text);
+            let trading = sim::trading_post::TradingCatalog::from_tables(&bundle.tables);
+            let mut market_resources: Vec<CatalogItem> = items.items().iter()
+                .filter(|item| !item.housing && trading.by_id(&item.id).is_some_and(|trade|
+                    trade.item_id.eq_ignore_ascii_case(&item.id) && sim::igw_market::eligible_item(trade)))
+                .cloned().collect();
+            market_resources.sort_by(|a,b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.id.cmp(&b.id)));
             (
                 SpawnNames::from_tables(&bundle.tables),
                 Progression::of_tables(&bundle.tables),
                 places_of_bundle(&world, &bundle),
-                ItemCatalog::from_tables(&bundle.tables, &bundle.text),
+                items,
+                market_resources,
             )
         };
         let path = map_dir(&layout, &config.level).join(TILES_FILE);
@@ -333,6 +344,7 @@ impl WorldLayer {
             progression,
             places,
             items,
+            market_resources,
             ..Self::new(world, names, tiles, config.max_spawns_per_request)
         })
     }
@@ -368,6 +380,11 @@ impl WorldLayer {
     /// Every item a game master can give.
     pub fn items(&self) -> &ItemCatalog {
         &self.items
+    }
+
+    /// The tradeable tier-one raw resources eligible for the virtual merchant.
+    pub fn market_resources(&self) -> &[CatalogItem] {
+        &self.market_resources
     }
 
     /// The same layer with the items `items`.

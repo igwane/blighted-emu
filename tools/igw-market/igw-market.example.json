@@ -9,7 +9,7 @@
   "max_open_orders": 6,
   "rules": [
     {
-      "item_id": "BeeswaxT1",
+      "item_id": "FlintT1",
       "sell_target": 20,
       "sell_price_cents": 20,
       "buy_target": 0,

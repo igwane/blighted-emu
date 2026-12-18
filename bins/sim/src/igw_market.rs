@@ -7,7 +7,7 @@ use nw_db::{NewOrder, OrderKind, SavedItemRolls};
 use nw_world::WorldFile;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use crate::{config::SimConfig, trading_post::{Settlements, TradingCatalog}};
+use crate::{config::SimConfig, trading_post::{Settlements, TradeItem, TradingCatalog}};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::{collections::HashSet, error::Error, fs, path::Path, time::{SystemTime, UNIX_EPOCH}};
 use uuid::Uuid;
@@ -74,7 +74,7 @@ impl Default for Settings {
             merchant_id: None, outpost: None, allow_virtual_issuance: false,
             enable_buy_orders: false, duration_days: 1, daily_sell_units: 40,
             daily_buy_cents: 500, max_open_orders: 6,
-            rules: vec![Rule { item_id: "BeeswaxT1".to_owned(), sell_target: 20,
+            rules: vec![Rule { item_id: "FlintT1".to_owned(), sell_target: 20,
                 sell_price_cents: 20, buy_target: 0, buy_price_cents: 10 }],
         }
     }
@@ -198,6 +198,13 @@ async fn writer_lock(db: &PgPool) -> Result<Transaction<'static, Postgres>> {
     Ok(transaction)
 }
 
+/// The same eligibility predicate used by the preview, publication and web catalog.
+pub fn eligible_item(item: &TradeItem) -> bool {
+    item.category.eq_ignore_ascii_case("Resources")
+        && item.family.eq_ignore_ascii_case("RawResources")
+        && item.tier == 1
+}
+
 fn prepare_catalog(sim: &SimConfig, cfg: &Settings) -> Result<(u64, TradingCatalog)> {
     if !sim.trading_post.allows(cfg.duration_days) { return fail("Durée non autorisée par le serveur."); }
     let outpost = site_id(cfg.outpost.as_deref().ok_or("Sélectionner une colonie.")?)?;
@@ -210,9 +217,9 @@ fn prepare_catalog(sim: &SimConfig, cfg: &Settings) -> Result<(u64, TradingCatal
     drop(bundle);
     for rule in &cfg.rules {
         let item = catalog.by_id(&rule.item_id).ok_or_else(|| format!("Item absent/non négociable: {}",rule.item_id))?;
-        if !item.category.eq_ignore_ascii_case("Resources") || !item.family.eq_ignore_ascii_case("RawResources") || item.tier != 1
-            || !item.item_id.eq_ignore_ascii_case(&rule.item_id) {
-            return fail(format!("Seules les ressources brutes de tier 1 sont autorisées: {}",rule.item_id));
+        if !eligible_item(item) || !item.item_id.eq_ignore_ascii_case(&rule.item_id) {
+            return fail(format!("Ressource non éligible: {} (catégorie={}, famille={}, tier={}). Seules Resources / RawResources / tier 1 sont actuellement autorisées.",
+                rule.item_id,item.category,item.family,item.tier));
         }
     }
     Ok((outpost, catalog))

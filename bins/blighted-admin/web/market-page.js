@@ -14,6 +14,7 @@ let dirty = true;
 let busy = false;
 let preview = null;
 let savedSettings = null;
+let marketResources = [];
 
 function row(values) {
   const tr = document.createElement('tr');
@@ -139,14 +140,28 @@ function option(value, label) {
 }
 
 function control(value, name, min, max) {
+  if (name === 'item_id') {
+    const el = document.createElement('select');
+    el.name = name;
+    el.required = true;
+    el.setAttribute('aria-label','Eligible resource');
+    el.append(option('', 'Choose a resource'),
+      ...marketResources.map(item => option(item.id, `${item.name} (${item.id})`)));
+    const existing = marketResources.find(item => item.id.toLowerCase() === String(value).toLowerCase());
+    if (value && !existing) {
+      // Preserve the saved value so the administrator can explicitly replace or remove it.
+      el.append(option(value, `Not eligible: ${value}`));
+    }
+    el.value = existing?.id || value || '';
+    return el;
+  }
   const el = document.createElement('input');
-  el.type = name === 'item_id' ? 'text' : 'number';
+  el.type = 'number';
   el.value = value;
   el.name = name;
   el.required = true;
   el.setAttribute('aria-label', name.replaceAll('_',' '));
-  if (el.type === 'number') {el.min = min; el.max = max; el.step = 1;}
-  else {el.maxLength = 100;}
+  el.min = min; el.max = max; el.step = 1;
   return el;
 }
 
@@ -206,7 +221,7 @@ function collect() {
     allow_virtual_issuance: field('allow-issuance').checked,
     enable_buy_orders: field('enable-buys').checked,
     rules: [...field('market-rules').rows].map(tr => {
-      const read = name => tr.querySelector(`input[name="${name}"]`).value;
+      const read = name => tr.querySelector(`[name="${name}"]`).value;
       return { item_id:read('item_id').trim(),sell_target:Number(read('sell_target')),
         sell_price_cents:Number(read('sell_price_cents')),buy_target:Number(read('buy_target')),
         buy_price_cents:Number(read('buy_price_cents')) };
@@ -223,6 +238,8 @@ function reason() {
 async function loadManagement() {
   const data = await request('/config');
   const s = data.settings;
+  marketResources = data.resources ?? [];
+  field('resource-count').textContent = `${marketResources.length} eligible resources`;
   savedSettings = s;
   field('merchant-select').replaceChildren(option('', 'Not configured'),
     ...data.merchants.map(m=>option(m.id,`${m.name} — locked`)));
@@ -247,7 +264,12 @@ async function loadManagement() {
   dirty = false;
   managementReady = true;
   buttons();
-  managementMessage(s.allow_virtual_issuance ? 'Publication enabled. A preview is still required.' : 'Publication disabled.');
+  const invalid = s.rules.filter(rule => !marketResources.some(item => item.id.toLowerCase() === rule.item_id.toLowerCase()));
+  if (invalid.length) {
+    managementMessage(`Replace or remove the ineligible rules: ${invalid.map(rule => rule.item_id).join(', ')}.`);
+  } else {
+    managementMessage(s.allow_virtual_issuance ? 'Publication enabled. A preview is still required.' : 'Publication disabled.');
+  }
 }
 
 async function action(work) {

@@ -55,7 +55,8 @@ créer le marchand, enregistrer les règles, simuler, publier et annuler ses ord
    **Create locked merchant**. Le compte créé est définitivement banni et dépourvu de
    mot de passe et de login Discord. Le nom IGWMarket est réservé globalement.
    L'opération ne publie aucun ordre et désactive la publication.
-3. Choisir la colonie, garder au départ les plafonds proposés, définir les règles puis
+3. Choisir la colonie, garder au départ les plafonds proposés, sélectionner les ressources
+   éligibles dans le catalogue déroulant (les articles non éligibles sont refusés), puis
    **Save configuration**. Les prix sont exprimés en centimes de pièce.
 4. **Preview replenishment** ne fait aucune écriture. Avant une publication de test,
    cocher **Allow virtual issuance**, enregistrer puis refaire la prévisualisation.
@@ -102,7 +103,7 @@ authentifié. La page affiche jusqu'à 200 lignes, les totaux portent sur le mon
    des coordonnées monde en mètres de cette colonie (moins de 100 m de son centre).
    Copier la valeur entre guillemets dans `outpost`.
 5. `market plan` vérifie les articles et la colonie à partir des données locales
-   et présente les propositions. L'exemple ne fournit qu'une ressource brute : BeeswaxT1.
+   et présente les propositions. L'exemple ne fournit qu'une ressource brute : FlintT1.
    20 centimes = 0,20 pièce. Ajouter d'autres IDs **validés** dans le catalogue local
    au besoin. Le prototype rejette les articles autres que les ressources brutes tier 1.
 6. Si le résultat est correct, modifier `allow_virtual_issuance` à `true`, puis

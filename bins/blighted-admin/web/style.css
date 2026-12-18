@@ -1077,7 +1077,7 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 .market-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
 .market-actions label { display: inline-flex; gap: 6px; align-items: center; }
 .game #market-management .market-manager-form .table-scroll { overflow: auto; margin: 0; width: 100%; }
-#market-rules input[type="text"] { min-width: 170px; width: 100%; }
+#market-rules select { min-width: 190px; width: 100%; }
 #market-rules input[type="number"] { width: 84px; min-width: 68px; }
 #market-reason { flex: 1 1 220px; }
 @media (max-width: 730px) {

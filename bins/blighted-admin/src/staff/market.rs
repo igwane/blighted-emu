@@ -80,7 +80,10 @@ fn settlements(state: &AppState) -> Vec<Value> {
         let name = capital.slice_name.rsplit(['/', '\\']).next().unwrap_or(&capital.slice_name);
         let id = settlement_wire_id(id).to_string();
         if result.iter().any(|value: &Value| value["id"].as_str()==Some(id.as_str())) {continue;}
-        result.push(json!({"id":id,"name":name.replace('_'," "),"x":capital.position[0],"y":capital.position[1]}));
+        let label = if name.to_ascii_lowercase().contains("windsward") {
+            format!("Corinthe / Corinth (Windsward) — {}", name.replace('_'," "))
+        } else { name.replace('_'," ") };
+        result.push(json!({"id":id,"name":label,"x":capital.position[0],"y":capital.position[1]}));
     }
     result.sort_by(|a,b| a["name"].as_str().cmp(&b["name"].as_str()));
     result
@@ -106,8 +109,10 @@ async fn configuration(state: &AppState, ctx: &Context<'_>) -> Result<Value> {
             }
         }
     }
+    let layer = state.world.get();
     Ok(json!({"settings":settings()?, "settlements":settlements(state),
-        "merchants":merchants, "durations":ctx.sim.trading_post.durations_days}))
+        "merchants":merchants, "durations":ctx.sim.trading_post.durations_days,
+        "resources":layer.market_resources()}))
 }
 
 async fn config(State(state): State<AppState>, Extension(actor): Extension<Actor>) -> Response {
@@ -150,6 +155,12 @@ async fn save(State(state): State<AppState>, Extension(actor): Extension<Actor>,
     let result = async {
         let cfg = &req.settings;
         igw_market::validate(cfg)?;
+        let layer = state.world.get();
+        for rule in &cfg.rules {
+            if !layer.market_resources().iter().any(|resource| resource.id.eq_ignore_ascii_case(&rule.item_id)) {
+                return Err(format!("Select an eligible resource from the catalog: {}",rule.item_id).into());
+            }
+        }
         if !ctx.sim.trading_post.allows(cfg.duration_days) {return Err("Order duration not allowed by the world.".into());}
         if let Some(id) = &cfg.outpost
             && !settlements(&state).iter().any(|site|site["id"].as_str()==Some(id.as_str())) {
