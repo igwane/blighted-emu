@@ -640,6 +640,8 @@ pub struct WorldSettings {
     /// The level this sim runs. The tutorial is a set of private instances: it hands players
     /// on only at its exit, into the open world (new-player-start note).
     pub level: LevelSpec,
+    /// Duration percentage of a normal logging/mining gather (100 = original server timing).
+    pub logging_mining_duration_percent: u32,
     /// The height of the level's sea (`terrain.json` `oceanLevel`), in metres: a player near it
     /// swims.
     pub ocean_level_m: f32,
@@ -8344,6 +8346,7 @@ mod tests {
             ghost_ttl_ms: GHOST_TTL_MS,
             tick_threads: 1,
             level: OPEN_WORLD_LEVEL,
+            logging_mining_duration_percent: 100,
             ocean_level_m: OCEAN_LEVEL_M,
             instance_role: false,
             world_events: false,

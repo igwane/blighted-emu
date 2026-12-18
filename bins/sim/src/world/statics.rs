@@ -477,18 +477,6 @@ pub(super) fn gatherers_changed(
     }
 }
 
-/// Send only the server's remaining work for an already-running gather. This does not start
-/// or end a gather, count another gatherer, or advance either reference counter.
-pub(super) fn gather_progress(amount: f32) -> BundleMember {
-    BundleMember {
-        component: GATHERING_COMPONENT,
-        state: MemberState::Gathering(GatheringState {
-            amount_remaining: Some(amount),
-            ..GatheringState::default()
-        }),
-    }
-}
-
 /// The own member when the water gather of player counters `counters` ends: a done state that
 /// names no gatherable, amount or efficiency (Observed: retail `Hive_Dye` 74.05 s, status 3,
 /// counters 2, after the 3746; the client ends its gather animation on it, and the 3746 alone left

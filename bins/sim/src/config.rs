@@ -237,6 +237,10 @@ pub struct SimConfig {
     pub resets: ResetClock,
     /// The open map level; the same as the director's.
     pub level: String,
+    /// IGW: duration percentage for normal logging and mining, to align the server with the
+    /// client progress ring. 100 restores the original duration.
+    #[serde(default = "default_logging_mining_duration_percent")]
+    pub logging_mining_duration_percent: u32,
     /// Most players in this sim.
     pub max_players: u32,
     /// Players see each other inside this radius, in metres.
@@ -457,6 +461,12 @@ const fn default_instance_request_timeout_ms() -> u64 {
     DEFAULT_INSTANCE_REQUEST_TIMEOUT_MS
 }
 
+/// Initial IGW calibration: harvesting ended at roughly 75% of the visible ring.
+/// Leave a small margin below 4/3 until the calibrated duration is tested in the client.
+const fn default_logging_mining_duration_percent() -> u32 {
+    132
+}
+
 /// Whether the mobs walk on the walk map when the file does not say.
 const DEFAULT_MOB_WALK_MAP: bool = true;
 
@@ -561,6 +571,9 @@ impl SimConfig {
         self.leaderboard_calendar()?;
         if self.level.is_empty() {
             return invalid("level", "must not be empty");
+        }
+        if !(100..=200).contains(&self.logging_mining_duration_percent) {
+            return invalid("logging_mining_duration_percent", "must be between 100 and 200");
         }
         if self.mob_id_block >= crate::mobs::MOB_ID_BLOCKS {
             return invalid("mob_id_block", "must be below 4080");
@@ -687,6 +700,7 @@ impl SimConfig {
             ghost_ttl_ms: self.ghost_ttl_ms,
             tick_threads: self.tick_threads(),
             level: self.level_spec(instances)?,
+            logging_mining_duration_percent: self.logging_mining_duration_percent,
             ocean_level_m,
             instance_role: self.role == SimRole::Instance,
             world_events: self.role == SimRole::OpenMap
@@ -1086,6 +1100,16 @@ pub(crate) mod tests {
             instance.level_spec(&InstanceCatalog::default()).is_err(),
             "an instance level needs its game mode"
         );
+    }
+
+    #[test]
+    fn logging_mining_calibration_defaults_and_bounds() {
+        let mut config = committed();
+        assert_eq!(config.logging_mining_duration_percent, 132);
+        config.logging_mining_duration_percent = 100;
+        assert!(config.validate().is_ok());
+        config.logging_mining_duration_percent = 201;
+        assert!(config.validate().is_err());
     }
 
     #[test]

@@ -37,6 +37,9 @@ client_build_config = "config/client-build.toml"
 edge_config = "config/edge.toml"
 # The level this sim runs. Use the same level as config/world-director.toml.
 level = "newworld_vitaeeterna"
+# IGW: logging and mining progress ring timing, percent of original server duration.
+# Default 132; 100 disables the calibration, valid range 100–200.
+# logging_mining_duration_percent = 132
 # The kind of sim:
 #   "openmap"   the open world (or the tutorial), in cells the world director gives it.
 #   "instance"  one expedition, raid or trial at a time. The level is then the lower-case map

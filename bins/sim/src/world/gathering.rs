@@ -92,8 +92,8 @@ use super::passives::EventCause;
 use super::quest_objects::gain_experience;
 use super::slots::Slot;
 use super::statics::{
-    GatherCounters, GatherRun, gather_ended, gather_progress, gather_started, gatherers_changed,
-    interactor_target, water_gather_ended,
+    GatherCounters, GatherRun, gather_ended, gather_started, gatherers_changed, interactor_target,
+    water_gather_ended,
 };
 use super::tradeskill::EventScale;
 use super::{Body, Player, SimWorld, gather_answer, gather_interrupted, send_now};
@@ -188,9 +188,6 @@ const HAND_EFFICIENCY: f32 = 1.0;
 /// left 10.852 of 20 (74 steps), 6.34 s more left 3.064 (63 steps); 10 gathers stopped within
 /// 0.1 s of their start kept nothing.
 const PROGRESS_STEP_MS: u64 = 100;
-/// IGW: resynchronize the predicted progress ring of a normal logging/mining gather.
-/// The harvest deadline and progress of an interrupted gather remain server-authoritative.
-const PROGRESS_SYNC_MS: u64 = 500;
 /// The gatherer count a gather of a shared corpse or start object sends at its start, which one
 /// player gathers at a time (Observed: retail 1 for 795 of 795 gathers of a shared open-world
 /// object, [`nw_content::gathering::InstancedGathers`]); a node sends its own gatherers.
@@ -362,8 +359,9 @@ pub(super) struct OpenGather {
     /// The work done per ms of gather.
     efficiency: f32,
     end_ms: u64,
-    /// Next remaining-work update for a normal logging/mining gather, if enabled for it.
-    progress_sync_at_ms: Option<u64>,
+    /// For calibrated tool gathers, the old (unscaled) deadline. The client can finish first,
+    /// using the same end/cancel message. No reward is possible before this original deadline.
+    client_finish_after_ms: Option<u64>,
     /// The gatherer count its start sent ([`NO_GATHERERS`] for a start that sent none).
     gatherers: u8,
     /// Its object is instanced ([`nw_content::gathering::InstancedGathers`]): the gather is the
@@ -752,6 +750,24 @@ impl SimWorld {
                 HAND_EFFICIENCY,
             ),
         };
+        // IGW: the client ring for ordinary mining/logging was still about 25% full at the
+        // original server deadline. Calibrate only these shared nodes, not hand gathers,
+        // encounters, group work or instant swings. Keep the start's wire efficiency unchanged.
+        let calibrate = tool_efficiency.is_some() && group.is_none() && !single_swing
+            && !instanced && mob.is_none() && object.is_none()
+            && matches!(gatherable.tradeskill.as_deref(), Some("Logging" | "Mining"));
+        let percent = if calibrate { self.settings.logging_mining_duration_percent } else { 100 };
+        let duration_percent = u64::from(percent);
+        let original_duration_ms = duration_ms;
+        let duration_ms = if percent > 100 {
+            original_duration_ms.saturating_mul(duration_percent).div_ceil(100)
+        } else {
+            original_duration_ms
+        };
+        #[allow(clippy::cast_precision_loss, reason = "a percentage between 100 and 200")]
+        let work_efficiency = if percent > 100 { efficiency * 100.0 / percent as f32 } else { efficiency };
+        let client_finish_after_ms = (percent > 100)
+            .then(|| now_ms.saturating_add(original_duration_ms));
         let run = GatherRun {
             amount,
             efficiency,
@@ -777,14 +793,7 @@ impl SimWorld {
         }
         let started = gather_started(request.target_entity, &mut player.gathers, run);
         player.extra_members.extend(started);
-        tracing::debug!(player = number, gatherable = %gatherable.id, duration_ms, single_swing, "gather");
-        // Logging and mining wait for animated impacts on the client. A client can lag behind
-        // the authoritative countdown, leaving part of the ring visible just before depletion.
-        // Re-send only the actual amount left, without changing duration or requesting a new
-        // gather. Leave hand gathers, instant swings, groups, corpses and quests alone.
-        let sync_progress = tool_efficiency.is_some()
-            && !single_swing && !instanced && group.is_none() && mob.is_none() && object.is_none()
-            && matches!(gatherable.tradeskill.as_deref(), Some("Logging" | "Mining"));
+        tracing::debug!(player = number, gatherable = %gatherable.id, duration_ms, original_duration_ms, percent, work_ms, efficiency, single_swing, "gather");
         self.open_gathers.push(OpenGather {
             number,
             request,
@@ -795,9 +804,9 @@ impl SimWorld {
             object,
             started_ms: now_ms,
             work_ms,
-            efficiency,
+            efficiency: work_efficiency,
             end_ms: now_ms.saturating_add(duration_ms),
-            progress_sync_at_ms: sync_progress.then(|| now_ms.saturating_add(PROGRESS_SYNC_MS)),
+            client_finish_after_ms,
             gatherers,
             instanced,
             group: group.is_some(),
@@ -854,7 +863,7 @@ impl SimWorld {
             work_ms,
             efficiency: HAND_EFFICIENCY,
             end_ms: now_ms.saturating_add(duration_ms),
-            progress_sync_at_ms: None,
+            client_finish_after_ms: None,
             gatherers: NO_GATHERERS,
             instanced: false,
             group: false,
@@ -1247,23 +1256,9 @@ impl SimWorld {
                     .start_object
                     .is_none_or(|object| objects.stands(object))
         });
-        let (due, mut later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.open_gathers)
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.open_gathers)
             .into_iter()
             .partition(|gather| now_ms >= gather.end_ms);
-        for gather in &mut later {
-            if gather.progress_sync_at_ms.is_some_and(|at| now_ms >= at) {
-                gather.progress_sync_at_ms = Some(now_ms.saturating_add(PROGRESS_SYNC_MS));
-                // The same whole work steps are used when a gather is interrupted. Never send
-                // zero on a running gather: only the normal authoritative end sends that.
-                #[allow(clippy::cast_precision_loss, reason = "a gather time of seconds")]
-                let amount = gather.work_left_ms(now_ms).max(1) as f32 / MS_PER_SECOND;
-                if let Some(entity) = self.player_by_number(gather.number)
-                    && let Some(mut player) = self.world.get_mut::<Player>(entity)
-                {
-                    player.extra_members.push(gather_progress(amount));
-                }
-            }
-        }
         self.open_gathers = later;
         // The gathers of each group node that ended before in this tick (`GatherCounters`).
         let mut group_ends: HashMap<[u8; RAW_ID_LEN], u32> = HashMap::new();
@@ -2032,8 +2027,12 @@ impl SimWorld {
         // tick that ends it here: the gather ends, it is not stopped, and the cancel is its
         // acknowledgement (live 2026-10-29: the watchtower crate's 2,541 ms gather got its
         // cancel at 2,571 ms and gave nothing).
+        // A calibrated gather may receive the client's end before our adjusted timer. The
+        // end and voluntary cancel share one wire message: accept only at/after the original
+        // unscaled completion time, never sooner than the former server's authoritative end.
         if let Some(at) = running
-            && now_ms >= self.open_gathers[at].end_ms
+            && (now_ms >= self.open_gathers[at].end_ms
+                || self.open_gathers[at].client_finish_after_ms.is_some_and(|earliest| now_ms >= earliest))
         {
             let gather = self.open_gathers.remove(at);
             self.end_gather(&gather, 0, now_ms);
@@ -3451,43 +3450,54 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_mining_gather_syncs_progress_without_ending_early_or_changing_counters() {
+    fn calibrated_mining_waits_for_the_ring_but_accepts_the_clients_end() {
         let (mut world, entity) = admitted();
+        world.settings.logging_mining_duration_percent = 132;
         world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
-        let end_ms = world.open_gathers.first().expect("gather runs").end_ms;
-        assert_eq!(end_ms, NOW + 4_000);
-        let counters = world.world.get::<Player>(entity).expect("player").gathers;
-        world.gathers_due(NOW + PROGRESS_SYNC_MS - 1);
+        let gather = world.open_gathers.first().expect("gather runs");
+        assert_eq!(gather.client_finish_after_ms, Some(NOW + 4_000));
+        assert_eq!(gather.end_ms, NOW + 5_280);
+        // Keep the advertised amount and efficiency; only the authoritative deadline is adjusted.
         assert_eq!(amount_sent(&world, entity), Some(8.0));
-        world.gathers_due(NOW + PROGRESS_SYNC_MS);
-        assert_eq!(amount_sent(&world, entity), Some(7.0));
         {
             let player = world.world.get::<Player>(entity).expect("player");
-            assert_eq!(player.gathers, counters);
-            assert_eq!(player.extra_members.last(), Some(&gather_progress(7.0)));
+            let efficiency = player.extra_members.iter().filter_map(|member| match &member.state {
+                MemberState::Gathering(state) => state.efficiency,
+                _ => None,
+            }).next_back();
+            assert_eq!(efficiency, Some(2.0));
         }
-        world.gathers_due(NOW + 3_500);
-        assert_eq!(amount_sent(&world, entity), Some(1.0));
-        assert_eq!(world.open_gathers.first().expect("gather runs").end_ms, end_ms);
+        world.gathers_due(NOW + 4_000);
         assert_eq!(mining(&world, entity), 0);
-        world.gathers_due(end_ms);
-        assert!(world.open_gathers.is_empty());
-        assert_eq!(amount_sent(&world, entity), Some(0.0));
+        assert_eq!(world.open_gathers.len(), 1);
+        world.gathers_due(NOW + 5_280);
         assert_eq!(mining(&world, entity), 64);
+        assert!(world.open_gathers.is_empty());
+
+        // The client may finish slightly earlier than the calibrated timer. No resource is lost,
+        // and a voluntary interruption before the original deadline still obtains no reward.
+        let (mut world, entity) = admitted();
+        world.settings.logging_mining_duration_percent = 132;
+        world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
+        world.cancel_gather(entity, 1, NOW + 3_900);
+        assert_eq!(mining(&world, entity), 0);
+        world.gather_open_world(entity, NUMBER, request(2, 0x12, VEIN), &[], NOW + 6_000);
+        world.cancel_gather(entity, 2, NOW + 11_200);
+        assert_eq!(mining(&world, entity), 64);
+        assert!(world.open_gathers.is_empty());
     }
 
     #[test]
-    fn a_synced_mining_gather_can_still_be_cancelled_without_a_reward() {
+    fn calibrated_mining_keeps_work_at_the_adjusted_rate_on_interrupt() {
         let (mut world, entity) = admitted();
+        world.settings.logging_mining_duration_percent = 132;
         with_kept_vein(&mut world, false);
         world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
-        world.gathers_due(NOW + PROGRESS_SYNC_MS);
-        assert_eq!(amount_sent(&world, entity), Some(7.0));
+        // The same whole-step calculation is preserved, using the calibrated work rate.
         world.cancel_gather(entity, 1, NOW + 1_250);
-        world.gathers_due(NOW + 4_000);
-        assert!(world.open_gathers.is_empty());
+        let remaining = world.kept_gathers.take(&KEPT_VEIN).expect("kept work");
+        assert_eq!(remaining, VEIN_MS - work_done_ms(1_250, 2.0 * 100.0 / 132.0));
         assert_eq!(mining(&world, entity), 0);
-        assert_eq!(world.kept_gathers.take(&KEPT_VEIN), Some(5_600));
     }
 
     /// A tool gather holds the pick in the gather hand (slot 9) until it ends, as retail's
