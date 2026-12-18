@@ -199,7 +199,7 @@ pub use town_projects::{
     TownProject, add_project_points, advance_town_projects, cancel_town_project, lifestyle_buffs,
     start_town_project, town_projects,
 };
-pub use market_admin::{market_admin_status, market_merchant_is_locked, provision_market_merchant};
+pub use market_admin::{market_admin_status, market_player_choices, market_merchant_is_locked, provision_market_merchant};
 pub use trading_post::AUDIT_TRADE as ECONOMY_KIND_PLAYER_TRADE;
 pub use trading_post::{
     CharacterOrders, Completed, Delivery, DeliveryNotice, MAX_COUNTED_MATCHES, NewOrder, Order,

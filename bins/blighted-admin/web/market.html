@@ -54,7 +54,7 @@
       </section>
       <section class="game-panel" id="market-management" aria-label="Virtual market management" hidden>
         <h2>Manage virtual market</h2>
-        <p class="hint">The service merchant supplies virtual goods and optional purchase funds. Provisioning does not post orders. Publication is off by default. Only raw tier-1 resources, up to 200 units and 50 gold per rolling 24 hours, are supported.</p>
+        <p class="hint">The service merchant supplies virtual goods and optional purchase funds. Provisioning does not post orders. Publication is off by default. Use the installed catalog to stock resources, consumables, and eligible equipment. The merchant has its own order limit; players' limits are unchanged.</p>
         <form class="gm market-manager-form" id="market-config-form">
           <div class="market-settings">
           <label for="merchant-select">Service merchant</label>
@@ -65,17 +65,23 @@
           <label for="duration-days">Order duration</label>
           <select id="duration-days"></select>
           <label for="daily-sell">Daily sell units</label>
-          <input type="number" id="daily-sell" min="0" max="200" required>
-          <label for="daily-buy">Daily buy budget (cents)</label>
-          <input type="number" id="daily-buy" min="0" max="5000" required>
+          <input type="number" id="daily-sell" min="0" max="50000" required>
+          <label for="daily-buy">Purchase budget / 24h (gold)</label>
+          <input type="number" id="daily-buy" min="0" max="100000" step="0.01" required>
+          <label for="player-seller">Buy offers from</label>
+          <select id="player-seller"><option value="">All players</option></select>
           <label for="max-open">Maximum open orders</label>
-          <input type="number" id="max-open" min="1" max="20" required>
+          <input type="number" id="max-open" min="1" max="500" required>
           </div>
           <div class="market-actions">
             <label><input type="checkbox" id="allow-issuance"> Allow virtual issuance</label>
             <label><input type="checkbox" id="enable-buys"> Enable buy orders</label>
+            <label><input type="checkbox" id="auto-buy"> Buy player offers at asking price</label>
+            <label><input type="checkbox" id="automatic-cycle"> Run every 5 minutes</label>
           </div>
-          <p class="hint">Prices are in cents of gold: 20 = 0.20 gold. Targets include all players' active orders in the world. <span id="resource-count"></span></p>
+          <p class="hint">Prices are in cents of gold: 20 = 0.20 gold. Stock targets refer to the merchant's own active orders. The purchase budget includes buyer taxes and funds committed to new buy orders. <span id="resource-count"></span></p>
+          <datalist id="market-catalog"></datalist>
+          <div class="market-actions"><button type="button" id="preset">Generate 240-item assortment</button></div>
           <div class="table-scroll">
             <table class="grid">
               <thead><tr><th>Item ID</th><th>Sell target</th><th>Sell price (cents)</th><th>Buy target</th><th>Buy price (cents)</th><th></th></tr></thead>
@@ -83,7 +89,7 @@
             </table>
           </div>
           <div class="market-actions">
-          <button type="button" id="add-rule">Add resource</button>
+          <button type="button" id="add-rule">Add item</button>
           <label for="market-reason">Audit reason</label>
           <input type="text" id="market-reason" class="wide" maxlength="500" placeholder="Reason for changes">
           <button type="submit" id="save-market">Save configuration</button>
@@ -94,11 +100,19 @@
         <p class="status" id="management-status" role="status">Loading management settings…</p>
         <div class="table-scroll">
           <table class="grid">
-            <thead><tr><th>Proposed item</th><th>Side</th><th>Quantity</th><th>Price (gold)</th><th>Current market stock</th></tr></thead>
+            <thead><tr><th>Proposed item</th><th>Side</th><th>Quantity</th><th>Price (gold)</th><th>Stock / purchase cost</th></tr></thead>
             <tbody id="market-preview"></tbody>
           </table>
         </div>
-        <p class="hint">Publication requires a fresh preview and explicit confirmation. No timer is started by these controls.</p>
+        <p class="status" id="budget-status"></p>
+        <p class="hint">Manual publication requires a fresh preview. Automatic mode runs every five minutes while the admin server is active; disable it and save to stop future cycles.</p>
+      </section>
+      <section class="game-panel" aria-label="Recent merchant purchases">
+        <h2>Recent purchases by IGWMarket</h2>
+        <div class="table-scroll"><table class="grid">
+          <thead><tr><th>Seller</th><th>Item ID</th><th>Quantity</th><th>Paid incl. tax (gold)</th><th>Time</th></tr></thead>
+          <tbody id="purchases"></tbody>
+        </table></div>
       </section>
       <section class="game-panel" aria-label="Stock and prices">
         <h2>Stock and prices</h2>
@@ -117,7 +131,7 @@
       </section>
       <section class="game-panel" aria-label="Open orders">
         <h2>Open orders <span class="status" id="order-count"></span></h2>
-        <p class="hint">Up to 200 newest open orders, across the world. The totals cover all active orders.</p>
+        <p class="hint">Up to 500 newest open orders, across the world. The totals cover all active orders.</p>
         <div class="table-scroll"><table class="grid">
           <thead><tr><th>Item ID</th><th>Type</th><th>Remaining</th><th>Price (gold)</th><th>Origin</th><th>Settlement ID</th><th>Expires</th><th>Order ID</th><th>Action</th></tr></thead>
           <tbody id="orders"></tbody>

@@ -165,6 +165,7 @@ pub fn serve(config_path: &Path) -> Result<(), RunError> {
                 }
                 None => state,
             };
+            tokio::spawn(crate::staff::market::automatic_worker(state.clone(), close.subscribe()));
             match front {
                 Front::Local(listen) => serve_http(listen, router(state), close).await,
                 Front::Https(listen, tls, _) => {

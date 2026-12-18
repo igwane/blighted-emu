@@ -22,9 +22,9 @@ enum Command {
     Status,
     /// Resolve a settlement from coordinates beside its trading post.
     Site { #[arg(long)] x: f32, #[arg(long)] y: f32 },
-    /// Preview proposed orders. Does not publish any order.
+    /// Preview proposed replenishment and purchases. Does not write market data.
     Plan,
-    /// Publish this cycle's proposed orders (requires config permission and --confirm).
+    /// Apply this cycle's orders and purchases (requires config permission and --confirm).
     Apply { #[arg(long)] confirm: bool },
     /// Cancel one order owned by the configured virtual merchant.
     Cancel { id: Uuid, #[arg(long)] confirm: bool },
@@ -42,6 +42,13 @@ async fn run() -> Result<()> {
             nw_db::market_admin_status(&db).await?
         } else {
             let cfg = igw_market::load_settings(&cli.market)?;
+            let id = cfg.merchant_id.ok_or("Configure the locked merchant first.")?;
+            let password = std::env::var(&sim.global_database_password_env)
+                .map_err(|_| format!("Variable {} absente. Charger l'environnement du serveur.",sim.global_database_password_env))?;
+            let global = nw_db::connect(&sim.global_database,&password).await?;
+            if !nw_db::market_merchant_is_locked(&global,&db,id).await? {
+                return Err("The virtual merchant must remain locked and never enter the world.".into());
+            }
             match cli.command {
                 Command::Plan => igw_market::cycle(&db,&sim,&cfg,false,None).await?,
                 Command::Apply {confirm:true} => igw_market::cycle(&db,&sim,&cfg,true,None).await?,

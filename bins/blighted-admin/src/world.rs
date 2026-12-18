@@ -311,7 +311,7 @@ impl WorldLayer {
             let trading = sim::trading_post::TradingCatalog::from_tables(&bundle.tables);
             let mut market_resources: Vec<CatalogItem> = items.items().iter()
                 .filter(|item| !item.housing && trading.by_id(&item.id).is_some_and(|trade|
-                    trade.item_id.eq_ignore_ascii_case(&item.id) && sim::igw_market::eligible_item(trade)))
+                    trade.item_id.eq_ignore_ascii_case(&item.id) && sim::igw_market::eligible_item(trade,item)))
                 .cloned().collect();
             market_resources.sort_by(|a,b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.id.cmp(&b.id)));
             (

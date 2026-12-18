@@ -17,7 +17,7 @@
 //! emails and addresses sealed, and only this site opens them for staff.
 
 pub mod api;
-mod market;
+pub(crate) mod market;
 
 use std::collections::BTreeMap;
 

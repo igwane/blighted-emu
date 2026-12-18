@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 const MERCHANT: &str = "IGWMarket";
 
-/// Reads the active market totals, up to 200 open orders and item aggregates, and
+/// Reads the active market totals, up to 500 open orders and item aggregates, and
 /// candidates for the virtual merchant. This never updates the database.
 ///
 /// # Errors
@@ -37,7 +37,7 @@ pub async fn market_admin_status(db: &PgPool) -> Result<Value, DbError> {
           c.quantity_open, c.quantity_posted, c.price AS price_cents, c.created_at, c.expires_at,
           COALESCE(p.name=$1,false) AS virtual_merchant
           FROM trading_post_contract c LEFT JOIN player_character p ON p.character_id=c.creator_id
-          WHERE c.status=0 AND c.expires_at>now() ORDER BY c.created_at DESC LIMIT 200) v"
+          WHERE c.status=0 AND c.expires_at>now() ORDER BY c.created_at DESC LIMIT 500) v"
     ).bind(MERCHANT).fetch_one(db).await?;
     let rollup: Value = sqlx::query_scalar(
         "SELECT COALESCE(jsonb_agg(v ORDER BY v.item_id), '[]'::jsonb) FROM
@@ -46,9 +46,18 @@ pub async fn market_admin_status(db: &PgPool) -> Result<Value, DbError> {
          min(price) FILTER (WHERE kind=1) AS lowest_sell_cents,
          max(price) FILTER (WHERE kind=0) AS highest_buy_cents
          FROM trading_post_contract WHERE status=0 AND expires_at>now()
-         GROUP BY item_id ORDER BY item_id LIMIT 200) v"
+         GROUP BY item_id ORDER BY item_id LIMIT 500) v"
     ).fetch_one(db).await?;
-    Ok(json!({"totals": totals, "merchants": candidates, "orders": orders, "items": rollup}))
+    let purchases: Value = sqlx::query_scalar(
+        "SELECT COALESCE(jsonb_agg(v ORDER BY v.at DESC),'[]'::jsonb) FROM
+         (SELECT a.at, a.contract_id::text AS order_id, a.item_id, a.quantity,
+          -a.coins::numeric AS cost_cents, COALESCE(s.name,'Unknown') AS seller
+          FROM economy_audit a JOIN player_character m ON m.character_id=a.character_id
+          LEFT JOIN player_character s ON s.character_id=a.other_character_id
+          WHERE m.name=$1 AND a.kind='trading_post_buy' AND a.coins<0
+          ORDER BY a.at DESC LIMIT 100) v"
+    ).bind(MERCHANT).fetch_one(db).await?;
+    Ok(json!({"totals": totals, "merchants": candidates, "orders": orders, "items": rollup, "purchases": purchases}))
 }
 
 /// Checks that a selected merchant is a never-played character of the permanently
@@ -100,4 +109,17 @@ pub async fn provision_market_merchant(global: &PgPool, world: &PgPool, world_id
             Err(error)
         }
     }
+}
+
+/// Lists player characters for the virtual merchant's optional direct purchase filter.
+/// Only names and UUIDs are returned, never account credentials.
+///
+/// # Errors
+///
+/// Returns a database error if the query fails.
+pub async fn market_player_choices(db: &PgPool) -> Result<Value, DbError> {
+    Ok(sqlx::query_scalar(
+        "SELECT COALESCE(jsonb_agg(v ORDER BY v.name),'[]'::jsonb) FROM
+         (SELECT character_id::text AS id, name FROM player_character WHERE name<>$1 ORDER BY name LIMIT 5000) v"
+    ).bind(MERCHANT).fetch_one(db).await?)
 }

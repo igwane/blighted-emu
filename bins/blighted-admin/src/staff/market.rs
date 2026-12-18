@@ -97,6 +97,10 @@ async fn checked_merchant(ctx: &Context<'_>, cfg: &Settings) -> Result<Uuid> {
     Ok(id)
 }
 
+async fn sqlx_players(db: &PgPool) -> Result<Value> {
+    Ok(nw_db::market_player_choices(db).await?)
+}
+
 async fn configuration(state: &AppState, ctx: &Context<'_>) -> Result<Value> {
     let data = nw_db::market_admin_status(ctx.world).await?;
     let mut merchants = Vec::new();
@@ -109,9 +113,10 @@ async fn configuration(state: &AppState, ctx: &Context<'_>) -> Result<Value> {
             }
         }
     }
+    let players: Value = sqlx_players(ctx.world).await?;
     let layer = state.world.get();
     Ok(json!({"settings":settings()?, "settlements":settlements(state),
-        "merchants":merchants, "durations":ctx.sim.trading_post.durations_days,
+        "merchants":merchants, "players":players, "durations":ctx.sim.trading_post.durations_days,
         "resources":layer.market_resources()}))
 }
 
@@ -157,8 +162,10 @@ async fn save(State(state): State<AppState>, Extension(actor): Extension<Actor>,
         igw_market::validate(cfg)?;
         let layer = state.world.get();
         for rule in &cfg.rules {
-            if !layer.market_resources().iter().any(|resource| resource.id.eq_ignore_ascii_case(&rule.item_id)) {
-                return Err(format!("Select an eligible resource from the catalog: {}",rule.item_id).into());
+            let info = layer.market_resources().iter().find(|resource|resource.id.eq_ignore_ascii_case(&rule.item_id))
+                .ok_or_else(|| format!("Select an eligible item from the catalog: {}",rule.item_id))?;
+            if rule.sell_target>igw_market::item_limit(info) || rule.buy_target>igw_market::item_limit(info) {
+                return Err(format!("{}: maximum {} units per order.",rule.item_id,igw_market::item_limit(info)).into());
             }
         }
         if !ctx.sim.trading_post.allows(cfg.duration_days) {return Err("Order duration not allowed by the world.".into());}
@@ -167,6 +174,9 @@ async fn save(State(state): State<AppState>, Extension(actor): Extension<Actor>,
             return Err("Select a settlement in this world.".into());
         }
         if cfg.merchant_id.is_some() {checked_merchant(&ctx,cfg).await?;}
+        if let Some(seller) = cfg.buyer_seller_id && !nw_db::market_player_choices(ctx.world).await?.as_array().is_some_and(|players|players.iter().any(|p|p["id"].as_str()==Some(seller.to_string().as_str()))) {
+            return Err("Select an existing player character.".into());
+        }
         if cfg.allow_virtual_issuance && (cfg.merchant_id.is_none() || cfg.outpost.is_none()) {
             return Err("Select the locked merchant and a settlement before enabling publication.".into());
         }
@@ -186,6 +196,7 @@ async fn provision(State(state): State<AppState>, Extension(actor): Extension<Ac
         let id = nw_db::provision_market_merchant(ctx.global,ctx.world,ctx.world_id).await?;
         cfg.merchant_id = Some(id);
         cfg.allow_virtual_issuance = false;  // the user must explicitly enable this separately
+        cfg.automatic_cycle = false;
         igw_market::save_settings(Path::new(MARKET_FILE),&cfg)?;
         Ok(json!({"merchant_id":id,"publication_enabled":false}))
     }.await;
@@ -225,4 +236,38 @@ async fn cancel(State(state): State<AppState>, Extension(actor): Extension<Actor
         igw_market::cancel(ctx.world,&cfg,req.id).await
     }.await;
     audited(&state,&actor,"market_cancel",json!({"reason":req.reason,"order":req.id}),result).await
+}
+
+/// Runs the opt-in automatic market maintenance while the admin server is running.
+/// It shares the web lock with configuration changes and the native database writer lock
+/// with the CLI. Existing installations are disabled until explicitly enabled in Market.
+pub(crate) async fn automatic_worker(state: AppState, mut closing: tokio::sync::watch::Receiver<bool>) {
+    if state.staff.is_none() { return; }
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => {},
+            _ = closing.changed() => { return; }
+        }
+        let _guard = WEB_LOCK.lock().await;
+        let result: Result<()> = async {
+            let cfg = settings()?;
+            if !cfg.automatic_cycle || !cfg.allow_virtual_issuance { return Ok(()); }
+            let staff = state.staff.as_ref().ok_or("Staff database not configured.")?;
+            let (global,world) = match &staff.store {
+                StaffStore::Postgres {global,world} => (global,world),
+                #[cfg(test)]
+                StaffStore::Memory(_) => return Ok(()),
+            };
+            let sim = load_sim_config(Path::new(SIM_FILE))?;
+            if sim.world_id != staff.world { return Err("Market world mismatch.".into()); }
+            let id = cfg.merchant_id.ok_or("Merchant not configured.")?;
+            if !nw_db::market_merchant_is_locked(global,world,id).await? {
+                return Err("Market merchant must remain locked.".into());
+            }
+            let result = igw_market::cycle(world,&sim,&cfg,true,None).await?;
+            tracing::info!(%result, "automatic IGW market cycle");
+            Ok(())
+        }.await;
+        if let Err(error) = result { tracing::warn!(%error,"automatic IGW market cycle failed"); }
+    }
 }
