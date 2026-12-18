@@ -275,10 +275,9 @@ const PROJECTILE_SPEED_PARAM: &str = "ProjectileSpeed";
 /// boar runs reached 6.96 m/s, its maximum 7.0).
 const RUN_CONFIG: &str = "RunToTarget";
 /// The navigation config of a flight (Observed: the prey trees' `FleeFromTarget`,
-/// `FleeAnyTowardHome`, `FleeAnyDirection` and `FleeFromDamage` name `Flee`; no slice has a
-/// navigation config of that kind for the turkey; the bison's slice has one, which picks its
-/// point). A flight with the config's picked point runs to it ([`MotionKind::Flight`]); one
-/// without runs from its target ([`MotionKind::Away`]).
+/// `FleeAnyTowardHome`, `FleeAnyDirection` and `FleeFromDamage` name `Flee`). A flight
+/// with the config's picked point runs to it ([`MotionKind::Flight`]); one without runs
+/// from its target ([`MotionKind::Away`]).
 const FLEE_CONFIG: &str = "Flee";
 /// How far ahead of a fleeing mob it steers, straight away from what it flees (our engineering
 /// limit: the first leg of a way around a solid).
@@ -2966,6 +2965,24 @@ impl MindState {
         };
         let max_slope = ai.arch(self.archetype).and_then(|arch| arch.max_slope_deg);
         let flight = self.flight_goal(ai, *at, target);
+        // A flight picks once. A config that still picks the mob's own place cannot take
+        // it away from a nearby target; use the ordinary straight-away flight instead.
+        if let MotionKind::Flight { goal, around: picker } = &mut motion.kind
+            && goal.is_none()
+            && let Some(target) = target
+        {
+            *goal = picker.params(ai, self.archetype).and_then(|params| {
+                let params = flight_pick_params(params);
+                self.pick_around(ai, *at, target.position, &params, around.ground)
+            });
+            if flight.is_some()
+                && goal.is_some_and(|point| {
+                    at.horizontal_distance(point) <= motion.steering.arrival_m
+                })
+            {
+                motion.kind = MotionKind::Away;
+            }
+        }
         // A move to its route's point that arrives short of the point ([`RouteWalk::reached`]).
         let mut short_of_point = false;
         let outcome = match &mut motion.kind {
@@ -3019,25 +3036,15 @@ impl MindState {
                     None
                 }
             },
-            MotionKind::Flight {
-                goal,
-                around: picker,
-            } => match target {
+            MotionKind::Flight { goal, .. } => match target {
                 None => Some(MotionOutcome::Failed),
-                Some(target) => {
-                    if goal.is_none() {
-                        *goal = picker.params(ai, self.archetype).and_then(|params| {
-                            self.pick_around(ai, *at, target.position, params, around.ground)
-                        });
+                Some(_) => match *goal {
+                    None => Some(MotionOutcome::Failed),
+                    Some(point) => {
+                        steer_along(&mut self.path, &mut mover, point, &motion.steering, dt_s)
+                            .then_some(MotionOutcome::Arrived)
                     }
-                    match *goal {
-                        None => Some(MotionOutcome::Failed),
-                        Some(point) => {
-                            steer_along(&mut self.path, &mut mover, point, &motion.steering, dt_s)
-                                .then_some(MotionOutcome::Arrived)
-                        }
-                    }
-                }
+                },
             },
             MotionKind::Away => match (target, self.last_damage) {
                 (None, None) => Some(MotionOutcome::Failed),
@@ -5022,6 +5029,31 @@ impl Blackboard for NoBoard {
     fn dynamic_scale(&self) -> Option<f64> {
         None
     }
+}
+
+/// Some slice Flee configs store a positive direct range alongside zero literal defaults
+/// in both BehaviorParameter fields (e.g. the turkey's 40..50 m and 330..30 degree cone).
+/// Unlike a tree node's parameterized pick, those zero defaults should not replace the
+/// config's direct range and angle. Otherwise every flight picks its own position and
+/// ends on the spot. Keep real nonzero or blackboard-backed parameters unchanged.
+fn flight_pick_params(params: &SelectPositionParams) -> SelectPositionParams {
+    let mut resolved = *params;
+    let zero_literal = |param: &Param| param.key.is_none() && param.number(&NoBoard) == Some(0.0);
+    if zero_literal(&params.range_min_param)
+        && zero_literal(&params.range_max_param)
+        && params.range_min.number(&NoBoard).is_some_and(|min| min >= 0.0)
+        && params.range_max.number(&NoBoard).is_some_and(|max| max > 0.0)
+    {
+        resolved.range_min_param = Param::UNSET;
+        resolved.range_max_param = Param::UNSET;
+        if zero_literal(&params.start_angle_param) {
+            resolved.start_angle_param = Param::UNSET;
+        }
+        if zero_literal(&params.stop_angle_param) {
+            resolved.stop_angle_param = Param::UNSET;
+        }
+    }
+    resolved
 }
 
 /// The world as one mob's tree reads it.
@@ -8771,6 +8803,82 @@ mod tests {
         assert!(
             at.horizontal_distance(farthest) > REACH_M,
             "the next leg runs on: {at:?}"
+        );
+    }
+
+    /// The installed rabbit/turkey Flee configurations give a 40..50 m direct range
+    /// but have literal zero in the parameter fields. The mob must not pick its own place.
+    #[test]
+    fn a_flight_config_ignores_zeroed_parameter_defaults() {
+        let mut data = flee_data(15.0, |_| Vec::new());
+        let kind = data.name_id(FLEE_CONFIG).expect("the config kind");
+        let value = |number: f32| Param::literal(Value::Float(number));
+        data.archetypes[0].nav_configs.push(NavConfig {
+            select_position: Some(SelectPositionParams {
+                origin: PositionType::Own,
+                anchor: PositionType::Target,
+                direction: Param::literal(Value::Int(ANCHOR_TO_ORIGIN)),
+                start_angle: value(330.0),
+                stop_angle: value(30.0),
+                range_min: value(40.0),
+                range_max: value(50.0),
+                start_angle_param: value(0.0),
+                stop_angle_param: value(0.0),
+                range_min_param: value(0.0),
+                range_max_param: value(0.0),
+                ..test_support::exact_pick()
+            }),
+            max_speed: 4.53,
+            min_speed: 3.0,
+            linear_acceleration: 10.0,
+            linear_deceleration: 10.0,
+            ..nw_ai::build::run_config(kind)
+        });
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let ground = FlatGround(GROUND_Z);
+        let player = east(3.0);
+        let seen = [Seen {
+            entity: 7,
+            position: player,
+        }];
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let mut at = START;
+        for now_ms in (0..5_000_u64).step_by(33) {
+            mind.step(&ai, &mut at, &alone_with(now_ms, &seen, &ground));
+        }
+        assert!(at.x < START.x, "fled away: {at:?}");
+        assert!(
+            at.horizontal_distance(player) >= 15.0,
+            "fled beyond its ambient vision: {at:?}"
+        );
+    }
+
+    /// A config pick of the mob's own place must use the existing straight-away flight
+    /// instead of reporting an instant arrival while the player is still close.
+    #[test]
+    fn a_zero_length_flight_pick_falls_back_to_away() {
+        let mut data = flee_data(15.0, |_| Vec::new());
+        let kind = data.name_id(FLEE_CONFIG).expect("the config kind");
+        data.archetypes[0].nav_configs.push(NavConfig {
+            select_position: Some(test_support::exact_pick()),
+            ..nw_ai::build::run_config(kind)
+        });
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let ground = FlatGround(GROUND_Z);
+        let player = east(3.0);
+        let seen = [Seen {
+            entity: 7,
+            position: player,
+        }];
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let mut at = START;
+        for now_ms in (0..12_000_u64).step_by(33) {
+            mind.step(&ai, &mut at, &alone_with(now_ms, &seen, &ground));
+        }
+        assert!(at.x < START.x, "fled away: {at:?}");
+        assert!(
+            at.horizontal_distance(player) >= 15.0,
+            "fled beyond its ambient vision: {at:?}"
         );
     }
 
