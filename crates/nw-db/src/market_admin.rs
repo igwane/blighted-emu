@@ -5,6 +5,9 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 
 use crate::error::DbError;
+use crate::account::{create_market_service_account, market_service_account_is_locked};
+use crate::{NewCharacter, character_by_id, insert_character, release_character_name};
+use uuid::Uuid;
 
 const MERCHANT: &str = "IGWMarket";
 
@@ -46,4 +49,55 @@ pub async fn market_admin_status(db: &PgPool) -> Result<Value, DbError> {
          GROUP BY item_id ORDER BY item_id LIMIT 200) v"
     ).fetch_one(db).await?;
     Ok(json!({"totals": totals, "merchants": candidates, "orders": orders, "items": rollup}))
+}
+
+/// Checks that a selected merchant is a never-played character of the permanently
+/// banned account without credentials, created for the virtual market.
+///
+/// # Errors
+///
+/// Returns a database error if either database cannot be reached.
+pub async fn market_merchant_is_locked(global: &PgPool, world: &PgPool, id: Uuid) -> Result<bool, DbError> {
+    let account: Option<Uuid> = sqlx::query_scalar(
+        "SELECT p.account_id FROM player_character p WHERE p.character_id=$1 AND p.name=$2
+          AND p.level_name IS NULL AND p.position_saved_at IS NULL
+          AND (SELECT count(*) FROM player_character q WHERE q.account_id=p.account_id)=1"
+    ).bind(id).bind(MERCHANT).fetch_optional(world).await?;
+    match account {
+        Some(id) => market_service_account_is_locked(global,id).await,
+        None => Ok(false),
+    }
+}
+
+/// Provisions the virtual merchant with an account that has no login credentials and
+/// a permanent ban. Reuses it only when the existing character passes the same check.
+/// Global name reservation and account creation are atomic; the world insert follows.
+/// A failed world insert may leave a disabled account, but never a usable login.
+///
+/// # Errors
+///
+/// Returns a duplicate-name error if an existing character is not the locked merchant,
+/// or a database error if provisioning fails.
+pub async fn provision_market_merchant(global: &PgPool, world: &PgPool, world_id: Uuid) -> Result<Uuid, DbError> {
+    let existing: Option<Uuid> = sqlx::query_scalar(
+        "SELECT character_id FROM player_character WHERE name=$1"
+    ).bind(MERCHANT).fetch_optional(world).await?;
+    if let Some(id) = existing {
+        return if market_merchant_is_locked(global,world,id).await? { Ok(id) }
+            else { Err(DbError::DuplicateCharacterName) };
+    }
+    let id = Uuid::new_v4();
+    let account_id = create_market_service_account(global,world_id,id).await?;
+    let new = NewCharacter { id, account_id, name: MERCHANT.to_owned(), appearance: json!({}) };
+    match insert_character(world,&new).await {
+        Ok(saved) => Ok(saved.id),
+        Err(error) => {
+            // If the failure happened after committing, retain the global reservation.
+            // If the world is unreachable, keep it too rather than risk another owner.
+            if matches!(character_by_id(world,id).await, Ok(None)) {
+                let _ = release_character_name(global,id).await;
+            }
+            Err(error)
+        }
+    }
 }

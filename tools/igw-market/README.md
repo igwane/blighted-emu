@@ -19,7 +19,7 @@ que le processus du monde, pas celui de client-bot. Exemple ci-dessous à adapte
 cd /home/newworld/blighted-emu
 find config local-data -iname '*sim*.toml'
 cargo build --locked --release -p sim --example igw-market
-cargo test --locked -p sim --example igw-market
+cargo test --locked -p sim --lib igw_market::tests
 python3 tools/igw-market/test_market_admin.py
 cp -n tools/igw-market/igw-market.example.json local-data/igw-market.json
 chmod 600 local-data/igw-market.json
@@ -45,7 +45,30 @@ même session HTTPS et la connexion de `[staff]` au monde. Les données nécessi
 un rang Game Master ou Head Admin. Aucune configuration supplémentaire lorsque
 Staff fonctionne déjà. Recompiler le binaire `blighted-admin` (`cargo build --locked
 --release -p blighted-admin`) et redémarrer uniquement le processus de l'admin
-selon la procédure habituelle. Cette page ne permet aucune écriture.
+selon la procédure habituelle. Les GM consultent le marché ; les Head Admin peuvent
+créer le marchand, enregistrer les règles, simuler, publier et annuler ses ordres.
+
+### Mise en service depuis l’interface
+
+1. Faire une sauvegarde de la base globale ET de la base du monde ; vérifier la page Staff.
+2. Connecté comme Head Admin, ouvrir le menu Market. Saisir une raison d'audit et cliquer
+   **Create locked merchant**. Le compte créé est définitivement banni et dépourvu de
+   mot de passe et de login Discord. Le nom IGWMarket est réservé globalement.
+   L'opération ne publie aucun ordre et désactive la publication.
+3. Choisir la colonie, garder au départ les plafonds proposés, définir les règles puis
+   **Save configuration**. Les prix sont exprimés en centimes de pièce.
+4. **Preview replenishment** ne fait aucune écriture. Avant une publication de test,
+   cocher **Allow virtual issuance**, enregistrer puis refaire la prévisualisation.
+   **Publish preview** vérifie que le plan et ses paramètres sont toujours identiques,
+   demande confirmation et journalise l'acteur. Toute erreur peut néanmoins suivre
+   une publication partielle : toujours contrôler les ordres dans ce cas.
+5. Les achats sont désactivés par défaut. La création du marchand et les ordres sont
+   deux opérations distinctes. Ne jamais donner de login à ce compte. Ne pas supprimer
+   celui-ci, ne pas retirer ses éventuelles livraisons. En cas d'échec de création dans la
+   base du monde, un compte global verrouillé orphelin peut subsister.
+
+Les contrôles web ne démarrent pas encore de timer. Une fois la première transaction
+validée en jeu, on pourra automatiser le cycle en suivant la section 5.
 
 ### Dashboard Python autonome (facultatif)
 

@@ -123,6 +123,7 @@ pub fn staff_routes() -> Router<AppState> {
         .route(REMOVE_LOGIN_BAN_ROUTE, post(remove_login_ban))
         .route(CONTACT_ROUTE, get(contact))
         .route(CLEAR_TOTP_ROUTE, post(clear_totp))
+        .merge(crate::staff::market::routes())
 }
 
 /// The query of the reports queue.
@@ -1704,6 +1705,20 @@ mod tests {
         assert_eq!(
             send_as(&staffed, ADMIN, post(MARKET_ROUTE, &json!({}))).await,
             StatusCode::METHOD_NOT_ALLOWED
+        );
+    }
+
+    #[tokio::test]
+    async fn market_management_requires_head_admin() {
+        let staffed = staffed();
+        for path in ["/api/staff/market/config", "/api/staff/market/plan"] {
+            let request = if path.ends_with("plan") { post(path, &json!({})) } else { get(path) };
+            assert_eq!(send_as(&staffed, GAME_MASTER, request).await, StatusCode::FORBIDDEN);
+        }
+        // In the memory fixture there is no actual world/global database to manage.
+        assert_eq!(
+            send_as(&staffed, ADMIN, get("/api/staff/market/config")).await,
+            StatusCode::SERVICE_UNAVAILABLE
         );
     }
 

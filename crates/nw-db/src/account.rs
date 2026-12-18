@@ -58,6 +58,44 @@ pub async fn create_password_account(
     Ok(account)
 }
 
+/// Creates the permanent non-login service account and reserves the market character
+/// name in one global transaction. No password, Discord identity or session is created.
+pub(crate) async fn create_market_service_account(
+    global: &PgPool,
+    world_id: Uuid,
+    character_id: Uuid,
+) -> Result<Uuid, DbError> {
+    let mut transaction = global.begin().await?;
+    let account = insert_account(&mut transaction, "IGWMarket").await?;
+    sqlx::query("UPDATE account SET banned = TRUE WHERE account_id = $1")
+        .bind(account.id).execute(&mut *transaction).await?;
+    let reserved = sqlx::query(
+        "INSERT INTO character_name (name_key, world_id, character_id) VALUES ($1, $2, $3)",
+    ).bind("igwmarket").bind(world_id).bind(character_id).execute(&mut *transaction).await;
+    match reserved {
+        Ok(_) => {}
+        Err(error) if is_unique_violation(&error, "character_name_pkey") => {
+            return Err(DbError::DuplicateCharacterName);
+        }
+        Err(error) => return Err(error.into()),
+    }
+    transaction.commit().await?;
+    Ok(account.id)
+}
+
+/// Verifies that an account is the dedicated service account and cannot authenticate.
+pub(crate) async fn market_service_account_is_locked(
+    global: &PgPool,
+    id: Uuid,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM account a WHERE a.account_id=$1
+            AND a.display_name='IGWMarket' AND a.banned=TRUE
+            AND NOT EXISTS(SELECT 1 FROM password_login p WHERE p.account_id=a.account_id)
+            AND NOT EXISTS(SELECT 1 FROM discord_login d WHERE d.account_id=a.account_id))"
+    ).bind(id).fetch_one(global).await?)
+}
+
 /// The account and stored password hash of a lower-case username.
 pub async fn password_login(
     pool: &PgPool,
@@ -291,6 +329,22 @@ mod tests {
     const EMAIL_KEY: &[u8] = b"email key";
     /// A Discord role id of the user in the login server (a made-up snowflake).
     const DISCORD_ROLE: &str = "1000000000000000001";
+
+    #[tokio::test]
+    async fn virtual_market_account_is_locked_without_login_and_reserves_name() {
+        with_test_schema(async |pool| {
+            GLOBAL_MIGRATOR.run(pool).await.expect("migrate");
+            let id = create_market_service_account(pool, Uuid::new_v4(), Uuid::new_v4()).await.expect("provision");
+            assert!(market_service_account_is_locked(pool,id).await.expect("locked"));
+            assert!(account_by_id(pool,id).await.expect("account").expect("exists").banned);
+            assert!(password_login(pool,"igwmarket").await.expect("lookup").is_none());
+            assert!(crate::character_name_taken(pool,"IGWMarket").await.expect("reserved"));
+            assert!(matches!(
+                create_market_service_account(pool, Uuid::new_v4(), Uuid::new_v4()).await,
+                Err(DbError::DuplicateCharacterName)
+            ));
+        }).await;
+    }
 
     #[tokio::test]
     async fn password_accounts_are_unique_and_found_by_username() {

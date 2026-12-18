@@ -33,7 +33,7 @@
     <h1 class="unseen">Trading post</h1>
     <div class="home-board">
       <section class="game-panel world" aria-label="Trading post">
-        <h2>Trading post <span class="status">Read only</span></h2>
+        <h2>Trading post <span class="status" id="market-mode">Read only</span></h2>
         <div class="facts">
           <div class="fact"><span>Open orders</span><strong id="open-orders">—</strong></div>
           <div class="fact"><span>Units for sale</span><strong id="sell-units">—</strong></div>
@@ -51,6 +51,54 @@
           <thead><tr><th>Name</th><th>Character ID</th><th>Eligibility</th></tr></thead>
           <tbody id="merchants"></tbody>
         </table></div>
+      </section>
+      <section class="game-panel" id="market-management" aria-label="Virtual market management" hidden>
+        <h2>Manage virtual market</h2>
+        <p class="hint">The service merchant supplies virtual goods and optional purchase funds. Provisioning does not post orders. Publication is off by default. Only raw tier-1 resources, up to 200 units and 50 gold per rolling 24 hours, are supported.</p>
+        <form class="gm market-manager-form" id="market-config-form">
+          <div class="market-settings">
+          <label for="merchant-select">Service merchant</label>
+          <select id="merchant-select"><option value="">Not configured</option></select>
+          <button type="button" id="provision">Create locked merchant</button>
+          <label for="outpost-select">Trading post settlement</label>
+          <select id="outpost-select"><option value="">Select settlement</option></select>
+          <label for="duration-days">Order duration</label>
+          <select id="duration-days"></select>
+          <label for="daily-sell">Daily sell units</label>
+          <input type="number" id="daily-sell" min="0" max="200" required>
+          <label for="daily-buy">Daily buy budget (cents)</label>
+          <input type="number" id="daily-buy" min="0" max="5000" required>
+          <label for="max-open">Maximum open orders</label>
+          <input type="number" id="max-open" min="1" max="20" required>
+          </div>
+          <div class="market-actions">
+            <label><input type="checkbox" id="allow-issuance"> Allow virtual issuance</label>
+            <label><input type="checkbox" id="enable-buys"> Enable buy orders</label>
+          </div>
+          <p class="hint">Prices are in cents of gold: 20 = 0.20 gold. Targets include all players' active orders in the world.</p>
+          <div class="table-scroll">
+            <table class="grid">
+              <thead><tr><th>Item ID</th><th>Sell target</th><th>Sell price (cents)</th><th>Buy target</th><th>Buy price (cents)</th><th></th></tr></thead>
+              <tbody id="market-rules"></tbody>
+            </table>
+          </div>
+          <div class="market-actions">
+          <button type="button" id="add-rule">Add resource</button>
+          <label for="market-reason">Audit reason</label>
+          <input type="text" id="market-reason" class="wide" maxlength="500" placeholder="Reason for changes">
+          <button type="submit" id="save-market">Save configuration</button>
+          <button type="button" id="plan-market" disabled>Preview replenishment</button>
+          <button type="button" id="apply-market" class="danger" disabled>Publish preview</button>
+          </div>
+        </form>
+        <p class="status" id="management-status" role="status">Loading management settings…</p>
+        <div class="table-scroll">
+          <table class="grid">
+            <thead><tr><th>Proposed item</th><th>Side</th><th>Quantity</th><th>Price (gold)</th><th>Current market stock</th></tr></thead>
+            <tbody id="market-preview"></tbody>
+          </table>
+        </div>
+        <p class="hint">Publication requires a fresh preview and explicit confirmation. No timer is started by these controls.</p>
       </section>
       <section class="game-panel" aria-label="Stock and prices">
         <h2>Stock and prices</h2>
@@ -71,7 +119,7 @@
         <h2>Open orders <span class="status" id="order-count"></span></h2>
         <p class="hint">Up to 200 newest open orders, across the world. The totals cover all active orders.</p>
         <div class="table-scroll"><table class="grid">
-          <thead><tr><th>Item ID</th><th>Type</th><th>Remaining</th><th>Price (gold)</th><th>Origin</th><th>Settlement ID</th><th>Expires</th><th>Order ID</th></tr></thead>
+          <thead><tr><th>Item ID</th><th>Type</th><th>Remaining</th><th>Price (gold)</th><th>Origin</th><th>Settlement ID</th><th>Expires</th><th>Order ID</th><th>Action</th></tr></thead>
           <tbody id="orders"></tbody>
         </table></div>
       </section>

@@ -1067,3 +1067,20 @@ details + details, .section-head ~ details { border-top: 1px solid var(--line); 
 .gear-icon { width: 48px; height: 48px; background: var(--gm-row); }
 .gear-icon img { width: 100%; height: 100%; object-fit: contain; }
 .gear-pager { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+
+/* IGW market controls: keep the settings and rules comfortably readable in the staff page. */
+.game #market-management .market-manager-form { display: flex; flex-direction: column; align-items: stretch; gap: 14px; padding: 0; }
+.market-settings { display: grid; grid-template-columns: minmax(100px, 185px) minmax(180px, 1fr); align-items: center; gap: 9px 16px; }
+.market-settings #provision { grid-column: 2; justify-self: start; }
+.market-settings select { min-width: 0; width: 100%; }
+.market-settings input[type="number"] { width: 130px; }
+.market-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
+.market-actions label { display: inline-flex; gap: 6px; align-items: center; }
+.game #market-management .market-manager-form .table-scroll { overflow: auto; margin: 0; width: 100%; }
+#market-rules input[type="text"] { min-width: 170px; width: 100%; }
+#market-rules input[type="number"] { width: 84px; min-width: 68px; }
+#market-reason { flex: 1 1 220px; }
+@media (max-width: 730px) {
+  .market-settings { grid-template-columns: 1fr; }
+  .market-settings #provision { grid-column: 1; }
+}
