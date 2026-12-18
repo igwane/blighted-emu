@@ -61,6 +61,7 @@ const RECORDS_PAGE: &str = "records.html";
 const TODO_PAGE: &str = "todo.html";
 const SCRIPTS_PAGE: &str = "scripts.html";
 const STAFF_PAGE: &str = "staff.html";
+const MARKET_PAGE: &str = "market.html";
 /// The GM page.
 pub const GM_PAGE_ROUTE: &str = "/gm";
 /// The gear page: every item of the game, given to a player online.
@@ -75,6 +76,8 @@ pub const TODO_PAGE_ROUTE: &str = "/todo";
 pub const SCRIPTS_PAGE_ROUTE: &str = "/scripts";
 /// The staff page: the reports queue, the world audit log and the staff actions.
 pub const STAFF_PAGE_ROUTE: &str = "/staff";
+/// The trading post administration page.
+pub const MARKET_PAGE_ROUTE: &str = "/market";
 
 /// What every route shares.
 #[derive(Debug, Clone)]
@@ -200,6 +203,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             STAFF_PAGE_ROUTE,
             get(|| web_file(UrlPath(STAFF_PAGE.to_owned()))),
+        )
+        .route(
+            MARKET_PAGE_ROUTE,
+            get(|| web_file(UrlPath(MARKET_PAGE.to_owned()))),
         )
         .route(
             LOGIN_PAGE_ROUTE,

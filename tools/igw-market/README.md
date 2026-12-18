@@ -38,7 +38,16 @@ vérifier le champ `world_database_password_env` du fichier sim. Ne pas utiliser
 de test par erreur. Les actions de lecture peuvent être exécutées indépendamment du
 gestionnaire de stock.
 
-## 2. Dashboard
+## 2. Dashboard natif (recommandé)
+
+Le menu **Market** est intégré dans `blighted-admin` à l'adresse `/market`, avec la
+même session HTTPS et la connexion de `[staff]` au monde. Les données nécessitent
+un rang Game Master ou Head Admin. Aucune configuration supplémentaire lorsque
+Staff fonctionne déjà. Recompiler le binaire `blighted-admin` (`cargo build --locked
+--release -p blighted-admin`) et redémarrer uniquement le processus de l'admin
+selon la procédure habituelle. Cette page ne permet aucune écriture.
+
+### Dashboard Python autonome (facultatif)
 
 Le terminal qui lance le dashboard doit avoir chargé les variables d'environnement :
 

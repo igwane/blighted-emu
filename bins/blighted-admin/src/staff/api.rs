@@ -37,7 +37,7 @@ use crate::server::AppState;
 use crate::staff::{
     ACTION_ROLES, ActionRole, CLEAR_TOTP, CONTACT, JAIL, KICK, LOGIN_BANS, MOVE_OFFLINE, MUTE,
     PERM_BAN, REPORTS, ROLLBACK, ReportFilter, ReportStateFilter, Staff, TEMP_BAN, WARN,
-    WORLD_AUDIT, role_name, rollback_change,
+    MARKET_READ, WORLD_AUDIT, role_name, rollback_change,
 };
 
 /// `GET`: the reports queue.
@@ -52,6 +52,8 @@ pub const WORLD_AUDIT_ROUTE: &str = "/api/staff/world-audit";
 pub const WORLD_AUDIT_ROW_ROUTE: &str = "/api/staff/world-audit/{id}";
 /// `GET`: the economy rows of a character.
 pub const ECONOMY_ROUTE: &str = "/api/staff/economy";
+/// `GET`: the world-wide trading post overview.
+pub const MARKET_ROUTE: &str = "/api/staff/market";
 /// `GET`: every staff action with its lowest role.
 pub const ROLES_ROUTE: &str = "/api/staff/roles";
 /// `POST`: sends a warning to a player.
@@ -106,6 +108,7 @@ pub fn staff_routes() -> Router<AppState> {
         .route(WORLD_AUDIT_ROUTE, get(world_audit))
         .route(WORLD_AUDIT_ROW_ROUTE, get(world_audit_row))
         .route(ECONOMY_ROUTE, get(economy))
+        .route(MARKET_ROUTE, get(market))
         .route(ROLES_ROUTE, get(roles))
         .route(WARN_ROUTE, post(warn))
         .route(MUTE_ROUTE, post(mute))
@@ -548,6 +551,25 @@ async fn economy(
     {
         Ok(rows) => Json(rows).into_response(),
         Err(error) => failed(&error),
+    }
+}
+
+async fn market(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+) -> Response {
+    if let Some(refused) = read_refused(&actor, MARKET_READ) {
+        return refused;
+    }
+    let Some(staff) = &state.staff else {
+        return no_staff();
+    };
+    match staff.market_status().await {
+        Ok(snapshot) => ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(snapshot)).into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "market snapshot");
+            (StatusCode::INTERNAL_SERVER_ERROR, "the market could not be read").into_response()
+        }
     }
 }
 
@@ -1661,6 +1683,28 @@ mod tests {
         assert!(json_of(&none).as_array().expect("rows").is_empty());
         let (status, _) = send(&staffed, get("/api/staff/world-audit/1")).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn market_snapshot_is_read_only_and_requires_game_master_rank() {
+        let staffed = staffed();
+        assert_eq!(
+            send_as(&staffed, MODERATOR, get(MARKET_ROUTE)).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send_as(&staffed, GAME_MASTER, get(MARKET_ROUTE)).await,
+            StatusCode::OK
+        );
+        let (status, body) = send(&staffed, get(MARKET_ROUTE)).await;
+        assert_eq!(status, StatusCode::OK);
+        let snapshot = json_of(&body);
+        assert_eq!(snapshot["totals"]["open_orders"], 0);
+        assert_eq!(snapshot["orders"], json!([]));
+        assert_eq!(
+            send_as(&staffed, ADMIN, post(MARKET_ROUTE, &json!({}))).await,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
     }
 
     #[tokio::test]

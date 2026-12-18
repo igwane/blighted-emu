@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Market · Blighted Emu</title>
+  <link rel="stylesheet" href="/web/style.css">
+  <script src="/web/theme.js"></script>
+</head>
+<body class="home-page game">
+  <nav class="rail" aria-label="Pages">
+    <span class="brand">Blighted Emu</span>
+    <a href="/">Home</a>
+    <a href="/live">Live</a>
+    <a href="/live3d">Live 3D</a>
+    <a href="/studio">Studio</a>
+    <a href="/records">Records</a>
+    <a href="/scripts">Scripts</a>
+    <a href="/todo">To-do</a>
+    <a href="/gm">GM</a>
+    <a href="/gear">Gear</a>
+    <a href="/staff">Staff</a>
+    <a href="/market" aria-current="page">Market</a>
+    <a href="/web/map.html">Map</a>
+    <a href="/web/captures.html">Captures</a>
+    <span class="bar-end">
+      <span class="status" id="me"></span>
+      <button type="button" id="logout" hidden>Log out</button>
+      <button type="button" class="theme" id="theme"></button>
+    </span>
+  </nav>
+  <main class="work sheet">
+    <h1 class="unseen">Trading post</h1>
+    <div class="home-board">
+      <section class="game-panel world" aria-label="Trading post">
+        <h2>Trading post <span class="status">Read only</span></h2>
+        <div class="facts">
+          <div class="fact"><span>Open orders</span><strong id="open-orders">—</strong></div>
+          <div class="fact"><span>Units for sale</span><strong id="sell-units">—</strong></div>
+          <div class="fact"><span>Units wanted</span><strong id="buy-units">—</strong></div>
+          <div class="fact"><span>Open buy value (gold)</span><strong id="buy-value">—</strong></div>
+        </div>
+        <form class="gm" id="market-tools">
+          <button type="button" id="refresh">Refresh</button>
+        </form>
+        <p class="status" id="status" role="status">Reading the market…</p>
+      </section>
+      <section class="game-panel" aria-label="Virtual merchant">
+        <h2>Virtual merchant</h2>
+        <div class="table-scroll"><table class="grid">
+          <thead><tr><th>Name</th><th>Character ID</th><th>Eligibility</th></tr></thead>
+          <tbody id="merchants"></tbody>
+        </table></div>
+      </section>
+      <section class="game-panel" aria-label="Stock and prices">
+        <h2>Stock and prices</h2>
+        <form class="gm" id="market-filters">
+          <label for="item-search">Filter item</label>
+          <input type="search" id="item-search" placeholder="Item ID">
+          <label for="order-side">Order type</label>
+          <select id="order-side"><option value="">All</option><option value="1">Sell</option><option value="0">Buy</option></select>
+          <label for="order-origin">Order origin</label>
+          <select id="order-origin"><option value="">All</option><option value="merchant">IGWMarket</option><option value="player">Player</option></select>
+        </form>
+        <div class="table-scroll"><table class="grid">
+          <thead><tr><th>Item ID</th><th>For sale</th><th>Lowest sell (gold)</th><th>Wanted</th><th>Highest buy (gold)</th></tr></thead>
+          <tbody id="items"></tbody>
+        </table></div>
+      </section>
+      <section class="game-panel" aria-label="Open orders">
+        <h2>Open orders <span class="status" id="order-count"></span></h2>
+        <p class="hint">Up to 200 newest open orders, across the world. The totals cover all active orders.</p>
+        <div class="table-scroll"><table class="grid">
+          <thead><tr><th>Item ID</th><th>Type</th><th>Remaining</th><th>Price (gold)</th><th>Origin</th><th>Settlement ID</th><th>Expires</th><th>Order ID</th></tr></thead>
+          <tbody id="orders"></tbody>
+        </table></div>
+      </section>
+    </div>
+  </main>
+  <script type="module" src="/web/market-page.js"></script>
+</body>
+</html>

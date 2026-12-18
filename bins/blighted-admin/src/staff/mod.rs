@@ -121,8 +121,13 @@ pub const CLEAR_TOTP: ActionRole = ActionRole {
     action: "staff_clear_totp",
     rank: ADMIN,
 };
+/// Read the world-wide trading post and virtual merchant snapshot.
+pub const MARKET_READ: ActionRole = ActionRole {
+    action: "staff_market_read",
+    rank: GAME_MASTER,
+};
 /// Every staff action, for the page.
-pub const ACTION_ROLES: [ActionRole; 13] = [
+pub const ACTION_ROLES: [ActionRole; 14] = [
     REPORTS,
     WARN,
     MUTE,
@@ -136,6 +141,7 @@ pub const ACTION_ROLES: [ActionRole; 13] = [
     LOGIN_BANS,
     CONTACT,
     CLEAR_TOTP,
+    MARKET_READ,
 ];
 
 /// A report with its staff state.
@@ -350,6 +356,22 @@ pub enum StaffStore {
 }
 
 impl Staff {
+    /// A read-only snapshot of the trading post of this staff world's database.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error if the snapshot cannot be read.
+    pub async fn market_status(&self) -> Result<serde_json::Value, DbError> {
+        match &self.store {
+            StaffStore::Postgres { world, .. } => nw_db::market_admin_status(world).await,
+            #[cfg(test)]
+            StaffStore::Memory(_) => Ok(serde_json::json!({
+                "totals": { "open_orders": 0, "sell_units": 0, "buy_units": 0, "buy_value_cents": 0 },
+                "items": [], "orders": [], "merchants": []
+            })),
+        }
+    }
+
     /// The reports of `filter`, newest first, each with its close.
     pub async fn reports(&self, filter: &ReportFilter) -> Result<Vec<ReportView>, DbError> {
         match &self.store {

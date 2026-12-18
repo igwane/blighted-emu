@@ -26,6 +26,16 @@
 
   root.dataset.theme = saved() === LIGHT ? LIGHT : DARK;
   document.addEventListener('DOMContentLoaded', () => {
+    // Keep the extension in the rail of the existing pages, without rewriting each page.
+    for (const rail of document.querySelectorAll('nav.rail')) {
+      const staff = rail.querySelector('a[href="/staff"]');
+      if (staff && !rail.querySelector('a[href="/market"]')) {
+        const market = document.createElement('a');
+        market.href = '/market';
+        market.textContent = 'Market';
+        staff.after(market);
+      }
+    }
     const button = document.getElementById(BUTTON_ID);
     const label = () => {
       button.textContent = root.dataset.theme === DARK ? 'Day' : 'Night';
