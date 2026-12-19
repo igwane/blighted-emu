@@ -20,6 +20,7 @@ mod conflicts;
 mod connect;
 mod consumable_cooldowns;
 mod contact;
+pub mod database_admin;
 mod control_points;
 mod economy_check;
 mod entitlements;

@@ -126,6 +126,7 @@ pub fn staff_routes() -> Router<AppState> {
         .merge(crate::staff::market::routes())
         .merge(crate::staff::live_settings::routes())
         .merge(crate::staff::events::routes())
+        .merge(crate::staff::database::routes())
 }
 
 /// The query of the reports queue.

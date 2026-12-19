@@ -1,0 +1,30 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+.db-work { max-width: none; min-width: 0; }
+.db-layout { display: grid; grid-template-columns: minmax(210px, 280px) minmax(0, 1fr); gap: 16px; align-items: start; }
+.db-sidebar, .db-content { min-width: 0; padding: 16px; }
+.db-sidebar label { display: block; margin-top: 12px; }
+.db-sidebar select, .db-sidebar input, .db-editor input:not([type=checkbox]) { width: 100%; }
+.db-list { max-height: 68vh; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+.db-list button { text-align: left; overflow-wrap: anywhere; padding: 8px; }
+.db-list button[aria-current=true] { border-color: var(--accent); color: var(--accent); }
+.db-list small { display: block; color: var(--mute); margin-top: 3px; }
+.db-heading, .db-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.db-heading { justify-content: space-between; }
+.db-heading h2 { overflow-wrap: anywhere; margin: 0; }
+.db-scroll { overflow: auto; max-width: 100%; margin-bottom: 10px; }
+.db-rows { max-height: 65vh; }
+.db-rows th { position: sticky; top: 0; background: var(--raised); z-index: 1; }
+.db-rows td { max-width: 240px; min-width: 80px; white-space: pre; overflow: hidden; text-overflow: ellipsis; font-family: var(--font-data); font-size: .85em; }
+.db-rows td:first-child { min-width: 66px; }
+.db-sensitive { color: var(--warn); font-weight: 600; }
+.db-page { justify-content: flex-end; }
+.db-editor { width: min(940px, 94vw); max-height: 90vh; overflow: auto; color: var(--ink); background: var(--surface); border: 1px solid var(--edge); padding: 20px; }
+.db-editor::backdrop { background: var(--overlay); }
+.db-edit-fields { display: grid; gap: 10px; max-height: 54vh; overflow: auto; margin: 12px 0; }
+.db-edit-row { border: 1px solid var(--line); padding: 10px; display: grid; gap: 6px; min-width: 0; }
+.db-edit-row textarea { font: .9em var(--font-data); min-height: 70px; resize: vertical; width: 100%; box-sizing: border-box; background: var(--ground); color: var(--ink); border: 1px solid var(--edge); }
+.db-edit-row strong { overflow-wrap: anywhere; }
+.db-edit-row label { display: flex; gap: 6px; align-items: center; }
+.db-edit-row small { color: var(--mute); }
+.db-work [hidden], .db-editor [hidden] { display: none !important; }
+@media (max-width: 850px) { .db-layout { grid-template-columns: minmax(0,1fr); } .db-list { max-height: 240px; } }

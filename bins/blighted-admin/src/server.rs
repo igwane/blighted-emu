@@ -63,6 +63,7 @@ const SCRIPTS_PAGE: &str = "scripts.html";
 const STAFF_PAGE: &str = "staff.html";
 const MARKET_PAGE: &str = "market.html";
 const SETTINGS_PAGE: &str = "settings.html";
+const DATABASE_PAGE: &str = "database.html";
 /// The GM page.
 pub const GM_PAGE_ROUTE: &str = "/gm";
 /// The gear page: every item of the game, given to a player online.
@@ -81,6 +82,8 @@ pub const STAFF_PAGE_ROUTE: &str = "/staff";
 pub const MARKET_PAGE_ROUTE: &str = "/market";
 /// The privileged live settings page.
 pub const SETTINGS_PAGE_ROUTE: &str = "/settings";
+/// The privileged database browser.
+pub const DATABASE_PAGE_ROUTE: &str = "/database";
 
 /// What every route shares.
 #[derive(Debug, Clone)]
@@ -211,6 +214,7 @@ pub fn router(state: AppState) -> Router {
             MARKET_PAGE_ROUTE,
             get(|| web_file(UrlPath(MARKET_PAGE.to_owned()))),
         )
+        .route(DATABASE_PAGE_ROUTE, get(|| web_file(UrlPath(DATABASE_PAGE.to_owned()))))
         .route(
             SETTINGS_PAGE_ROUTE,
             get(|| web_file(UrlPath(SETTINGS_PAGE.to_owned()))),

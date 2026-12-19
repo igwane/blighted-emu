@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Database · Blighted Emu</title>
+  <link rel="stylesheet" href="/web/style.css">
+  <link rel="stylesheet" href="/web/database.css">
+  <script src="/web/theme.js"></script>
+</head>
+<body class="home-page game">
+  <nav class="rail" aria-label="Pages">
+    <span class="brand">Blighted Emu</span>
+    <a href="/">Home</a>
+    <a href="/live">Live</a>
+    <a href="/live3d">Live 3D</a>
+    <a href="/studio">Studio</a>
+    <a href="/records">Records</a>
+    <a href="/scripts">Scripts</a>
+    <a href="/todo">To-do</a>
+    <a href="/gm">GM</a>
+    <a href="/gear">Gear</a>
+    <a href="/staff">Staff</a>
+    <a href="/market">Market</a>
+    <a href="/settings">Settings</a>
+    <a href="/database" aria-current="page">Database</a>
+    <a href="/web/map.html">Map</a>
+    <a href="/web/captures.html">Captures</a>
+    <span class="bar-end">
+      <span class="status" id="me"></span>
+      <button type="button" id="logout" hidden>Log out</button>
+      <button type="button" class="theme" id="theme"></button>
+    </span>
+  </nav>
+  <main class="work sheet db-work">
+    <h1>Database</h1>
+    <p class="hint">Head Admin only. Direct edits bypass gameplay validation and can be overwritten by a running sim. Back up first and log affected characters out. All row reads and edits are audited; sensitive data is hidden unless explicitly revealed.</p>
+    <div class="db-layout">
+      <aside class="game-panel db-sidebar">
+        <h2>Tables</h2>
+        <label for="database">Database</label>
+        <select id="database"><option value="world">World</option><option value="global">Global (sensitive)</option></select>
+        <label for="table-search">Find a table</label>
+        <input id="table-search" type="search" placeholder="Schema or table">
+        <p id="table-count" class="hint"></p>
+        <div id="table-list" class="db-list"></div>
+      </aside>
+      <section class="game-panel db-content">
+        <div class="db-heading"><h2 id="table-title">Select a table</h2><button id="refresh" type="button" disabled>Refresh</button></div>
+        <p id="status" role="status" class="status">Loading tables…</p>
+        <div id="table-controls" hidden>
+          <div class="db-tools">
+            <button type="button" id="reveal">Reveal sensitive data</button>
+            <button type="button" id="structure" aria-expanded="false">Structure</button>
+          </div>
+          <p class="hint" id="sensitivity"></p>
+          <div id="structure-box" class="db-scroll" hidden><table class="grid"><thead><tr><th>Column</th><th>Type</th><th>Nullable</th><th>Primary key</th><th>Generated</th><th>Sensitive</th></tr></thead><tbody id="columns"></tbody></table></div>
+          <form id="filter-form" class="db-tools">
+            <label for="filter-column">Filter</label><select id="filter-column"></select>
+            <input id="filter" type="search" maxlength="256" placeholder="Contains">
+            <button type="submit">Search</button><button type="button" id="clear-filter">Clear</button>
+          </form>
+          <div class="db-scroll db-rows"><table class="grid"><thead id="row-head"></thead><tbody id="rows"></tbody></table></div>
+          <div class="db-tools db-page">
+            <button id="prev" type="button" disabled>Previous</button><span id="page-info"></span><button id="next" type="button" disabled>Next</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+  <dialog id="editor" class="game-panel db-editor">
+    <form id="edit-form">
+      <div class="db-heading"><h2 id="edit-title">Edit row</h2><button type="button" id="close-editor">Close</button></div>
+      <p class="hint">Values use PostgreSQL text syntax. Tick NULL for SQL NULL. Only changed fields are written. Generated columns cannot be edited.</p>
+      <div id="edit-fields" class="db-edit-fields"></div>
+      <label for="reason">Audit reason (do not include secrets)</label>
+      <input id="reason" maxlength="500" required autocomplete="off">
+      <p class="status" role="status" id="edit-status"></p>
+      <div class="db-tools"><button type="submit" id="save">Review and save</button></div>
+    </form>
+  </dialog>
+  <script type="module" src="/web/database-page.js"></script>
+</body>
+</html>

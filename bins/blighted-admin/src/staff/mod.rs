@@ -19,6 +19,7 @@
 pub mod api;
 pub(crate) mod live_settings;
 pub(crate) mod events;
+pub(crate) mod database;
 pub(crate) mod market;
 
 use std::collections::BTreeMap;

@@ -42,7 +42,7 @@ const PUBLIC_ROUTES: [&str; 5] = [
 const WEB_PREFIX: &str = "/web/";
 /// Pages that send a visitor without a session to the login page (the map and captures pages
 /// too, though they sit among the public web files).
-const PAGES: [&str; 13] = [
+const PAGES: [&str; 14] = [
     HOME_PAGE_ROUTE,
     LIVE_PAGE_ROUTE,
     LIVE3D_PAGE_ROUTE,
@@ -54,6 +54,7 @@ const PAGES: [&str; 13] = [
     STAFF_PAGE_ROUTE,
     MARKET_PAGE_ROUTE,
     SETTINGS_PAGE_ROUTE,
+    crate::server::DATABASE_PAGE_ROUTE,
     MAP_PAGE_ROUTE,
     CAPTURES_PAGE_ROUTE,
 ];

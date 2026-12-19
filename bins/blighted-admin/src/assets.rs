@@ -47,6 +47,9 @@ pub fn asset(name: &str) -> Option<Asset> {
         "characters.js" => (JS, include_str!("../web/characters.js")),
         "market.html" => (HTML, include_str!("../web/market.html")),
         "market-page.js" => (JS, include_str!("../web/market-page.js")),
+        "database.html" => (HTML, include_str!("../web/database.html")),
+        "database-page.js" => (JS, include_str!("../web/database-page.js")),
+        "database.css" => (CSS, include_str!("../web/database.css")),
         "settings.html" => (HTML, include_str!("../web/settings.html")),
         "settings-page.js" => (JS, include_str!("../web/settings-page.js")),
         "event-settings.js" => (JS, include_str!("../web/event-settings.js")),
@@ -93,6 +96,8 @@ mod tests {
             Some(HTML)
         );
         assert_eq!(asset("style.css").map(|file| file.content_type), Some(CSS));
+        assert_eq!(asset("database.html").map(|file| file.content_type), Some(HTML));
+        assert_eq!(asset("database.css").map(|file| file.content_type), Some(CSS));
         assert_eq!(asset("market.html").map(|file| file.content_type), Some(HTML));
         assert_eq!(asset("market-page.js").map(|file| file.content_type), Some(JS));
         for script in [
@@ -111,6 +116,7 @@ mod tests {
             "characters.js",
             "item-profile.js",
             "event-settings.js",
+            "database-page.js",
             "item-model.js",
             "GLTFLoader.js",
             "BufferGeometryUtils.js",
