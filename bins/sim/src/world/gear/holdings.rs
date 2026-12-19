@@ -1053,6 +1053,79 @@ impl Gear {
             .collect()
     }
 
+    /// Unlocked material stacks available in the named local storage, in slot order.
+    /// No worn items, other storage chests or locked stacks can be consumed by crafting.
+    pub(in crate::world) fn craft_storage_materials(
+        &self,
+        storage: &[u8; RAW_ID_LEN],
+    ) -> Vec<(String, u32)> {
+        self.holdings
+            .storages
+            .get(storage)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|stack| !stack.item.locked)
+            .map(|stack| (stack.item_id.clone(), stack.item.quantity))
+            .collect()
+    }
+
+    /// The number of unlocked units available to a craft in one storage chest.
+    pub(in crate::world) fn craft_storage_count(
+        &self,
+        storage: &[u8; RAW_ID_LEN],
+        item_id: &str,
+    ) -> u32 {
+        self.holdings
+            .storages
+            .get(storage)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|stack| !stack.item.locked && stack.item_id.eq_ignore_ascii_case(item_id))
+            .fold(0_u32, |total, stack| total.saturating_add(stack.item.quantity))
+    }
+
+    /// Consumes unlocked material directly from a named chest without moving it through
+    /// the bag or requiring an open storage UI. Refuses without changing anything if short.
+    pub(in crate::world) fn take_storage_for_craft(
+        &mut self,
+        storage: [u8; RAW_ID_LEN],
+        item_id: &str,
+        quantity: u32,
+    ) -> bool {
+        if quantity == 0 {
+            return true;
+        }
+        if self.craft_storage_count(&storage, item_id) < quantity {
+            return false;
+        }
+        let Some(slots) = self.holdings.storages.get_mut(&storage) else {
+            return false;
+        };
+        let mut left = quantity;
+        for entry in slots {
+            if left == 0 {
+                break;
+            }
+            let Some(stack) = entry.as_mut().filter(|stack| {
+                !stack.item.locked && stack.item_id.eq_ignore_ascii_case(item_id)
+            }) else {
+                continue;
+            };
+            let taken = left.min(stack.item.quantity);
+            stack.item.quantity -= taken;
+            stack.reason = nw_messages::items::SYNC_CRAFT_USED;
+            left -= taken;
+            if stack.item.quantity == 0 {
+                *entry = None;
+            }
+        }
+        self.storage_touched(storage);
+        self.note_items(ItemReason::Craft, item_id, -i64::from(quantity));
+        true
+    }
+
     /// The total quantity of each item over every storage chest of the player, by item id.
     pub(in crate::world) fn stored_totals(&self) -> BTreeMap<String, u32> {
         let mut totals = BTreeMap::new();

@@ -7,7 +7,8 @@
 //! ledgers). The close of the window (2999) gets one more idle update.
 //!
 //! A craft needs a station of the recipe's name and tier ([`Recipe::made_at`]), its tradeskill's
-//! rank at the recipe's `RecipeLevel`, the ingredients in the bag and the fee in the wallet: the
+//! rank at the recipe's `RecipeLevel`, its ingredients in the bag or local settlement storage,
+//! and the fee in the wallet: the
 //! recipes' `CraftingFee` at the territory's crafting or refining fee
 //! ([`super::land_claims::station_fee`]), whatever fee the client sent (retail took the client's
 //! shown fee at 34 of 34 crafts, so the shown fee is the server's own; the territory standing
@@ -25,6 +26,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
+use nw_bus::ItemPlace;
 use nw_content::crafting::{
     IngredientGearScore, IngredientKind, Recipe, RecipeDetails, Recipes, StructureCosts,
 };
@@ -48,6 +50,7 @@ use nw_messages::{
     committed_resource,
 };
 use nw_sim_core::Position;
+use nw_world::settlements::settlement_storage;
 use nw_world::stations::CraftingStation;
 use uuid::Uuid;
 
@@ -59,8 +62,9 @@ use super::slots::Slot;
 use super::statics::interactor_target;
 use super::tradeskill::EventScale;
 use super::wallet::CoinReason;
-use super::{Player, SimWorld, gather_answer, send_now};
+use super::{Body, Player, SimWorld, gather_answer, send_now};
 use crate::objectives::Event;
+use crate::trading_post::STORAGE_REACH_M;
 
 /// First slot key of a crafting station: its index is added. Keys are never sent; they stay
 /// above every player and mob number and below the loot bags.
@@ -452,6 +456,8 @@ pub(super) struct PendingCraft {
     number: u64,
     /// The stacks it takes at its end.
     taken: Vec<Taken>,
+    /// Local settlement storage at the start; never substituted with another chest.
+    storage: Option<[u8; RAW_ID_LEN]>,
     /// The coins it takes at its end.
     fee: u32,
     recipe: String,
@@ -508,7 +514,7 @@ enum CraftRefusal {
     RecipeLevel,
     /// The wallet holds less than the fee.
     Fee,
-    /// The bag lacks an ingredient.
+    /// The bag and eligible local storage lack an ingredient.
     Ingredient,
     /// The player lacks the recipe's required achievement, has its hiding one, or has the one
     /// it unlocks and that blocks a recraft.
@@ -554,10 +560,20 @@ impl SimWorld {
         player.station_interaction = Some(request.interaction);
     }
 
+    /// Use the same settlement and reach as the local storage interaction, not the last
+    /// chest opened remotely, or an arbitrary chest from the character's holdings.
+    fn local_craft_storage(&self, entity: Entity) -> Option<[u8; RAW_ID_LEN]> {
+        let at = self.world.get::<Body>(entity)?.motion.position();
+        self.content
+            .settlements
+            .nearest_within(at.x, at.y, STORAGE_REACH_M)
+            .map(settlement_storage)
+    }
+
     /// Player `number` (`entity`) crafts `crafts` of the recipe whose lowercase id has the CRC-32
     /// `recipe` at `now_ms`, from the `picked` ingredients (its client shows the fee `fee`; the
     /// server charges the recipes' own at the territory's rate): at a station of the recipe's name and tier, at the
-    /// recipe's level, with every ingredient in the bag and the fee in the wallet. The ingredients and the fee are taken with the
+    /// recipe's level, with every ingredient in the bag or local storage and the fee in the wallet. The ingredients and the fee are taken with the
     /// output, [`CRAFT_MS`] later ([`SimWorld::crafts_due`]): retail newchar 2026-09-18 changed
     /// the bag (1755) only after the result (2993) at 535.01 s, the request at 533.94 s took
     /// nothing; taking them at the request made the live client say the craft attempt failed
@@ -610,13 +626,23 @@ impl SimWorld {
                 "craft fee differs from the client's"
             );
         }
-        let perk_items = self.perk_items_of(entity, &recipe.item, choice, details.max_perk_items);
+        let storage = self.local_craft_storage(entity);
+        let perk_items = match self.perk_items_of(
+            entity, &recipe.item, choice, details.max_perk_items, storage.as_ref(),
+        ) {
+            Ok(items) => items,
+            Err(refusal) => {
+                tracing::debug!(player = number, recipe = %recipe.id, ?refusal, "craft refused: invalid or unavailable perk item");
+                self.send_idle(entity, header);
+                return;
+            }
+        };
         let taken = if !open {
             Err(CraftRefusal::Locked)
         } else if !cooled {
             Err(CraftRefusal::Cooldown)
         } else if level_reached {
-            self.ingredients_of(entity, &recipe, crafts, picked, &perk_items, charged)
+            self.ingredients_of(entity, &recipe, crafts, picked, &perk_items, charged, storage.as_ref())
         } else {
             Err(CraftRefusal::RecipeLevel)
         };
@@ -630,7 +656,7 @@ impl SimWorld {
         };
         let roll = self.craft_roll(entity, &recipe, &details, &taken, &perk_items, choice);
         let bonus = self.bonus_crafts(entity, recipe_crc, details.tradeskill.as_deref(), crafts);
-        tracing::debug!(player = number, recipe = %recipe.id, crafts, bonus, charged, "craft");
+        tracing::debug!(player = number, recipe = %recipe.id, crafts, bonus, charged, local_storage = storage.is_some(), ?taken, "craft");
         let achievements = details.craft_achievements().map(str::to_owned).collect();
         let ingredients = recipe.ingredients.iter().fold(0_u32, |sum, ingredient| {
             sum.saturating_add(ingredient.quantity)
@@ -639,6 +665,7 @@ impl SimWorld {
             header,
             number,
             taken,
+            storage,
             fee: charged,
             recipe: recipe.id.clone(),
             item: recipe.item,
@@ -687,51 +714,37 @@ impl SimWorld {
         }
     }
 
-    /// The perk items of `choice` that player `entity` carries and that may go on `item`: the
-    /// item ids of those whose CRC-32 the choice names and that have a perk bucket, at most
-    /// `allowed` (the recipe's `MaxPerkItemsAllowed`, else the item's perk slots).
+    /// Validate named modifiers against the bag and eligible local storage; do not silently
+    /// turn an unavailable selected modifier into an unmodified gear craft.
     fn perk_items_of(
         &self,
         entity: Entity,
         item: &str,
         choice: &CraftChoice,
         allowed: Option<u32>,
-    ) -> Vec<String> {
+        storage: Option<&[u8; RAW_ID_LEN]>,
+    ) -> Result<Vec<String>, CraftRefusal> {
         let rolls = &self.content.item_rolls;
         if choice.perk_items.is_empty() || !rolls.item(item).is_some_and(|row| row.rolls()) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let Some(gear) = self
-            .world
-            .get::<Player>(entity)
+        let gear = self.world.get::<Player>(entity)
             .and_then(|player| player.gear.as_ref())
-        else {
-            return Vec::new();
-        };
+            .ok_or(CraftRefusal::Ingredient)?;
         let limit = allowed.map_or(PERK_SLOTS, |allowed| {
             usize::try_from(allowed).unwrap_or(PERK_SLOTS)
         });
-        let carried: Vec<String> = gear
-            .carried()
-            .into_iter()
-            .map(|carried| carried.item_id)
-            .collect();
-        choice
-            .perk_items
-            .iter()
-            .filter_map(|crc| {
-                carried
-                    .iter()
-                    .find(|item_id| lowercase_crc32(item_id) == *crc)
-                    .filter(|item_id| {
-                        rolls
-                            .item(item_id)
-                            .is_some_and(|row| row.resource_bucket.is_some())
-                    })
-                    .cloned()
-            })
-            .take(limit)
-            .collect()
+        let available = craft_materials(gear, storage);
+        choice.perk_items.iter().take(limit).map(|crc| {
+            available.iter()
+                .find(|(id, _)| lowercase_crc32(id) == *crc)
+                .filter(|(id, _)| rolls.item(id).is_some_and(|row| row.resource_bucket.is_some()))
+                .map(|(id, _)| id.clone())
+                .ok_or_else(|| {
+                    tracing::debug!(item_crc = *crc, "craft modifier not available");
+                    CraftRefusal::Ingredient
+                })
+        }).collect()
     }
 
     /// The rolls of the gear item `recipe` makes for player `entity` from the `taken` stacks
@@ -811,11 +824,9 @@ impl SimWorld {
         Some(CraftRoll { gear_score, forced })
     }
 
-    /// The stacks `crafts` of `recipe` take from the bag of player `entity`, with one of each
-    /// of `perk_items` per craft, and `fee` coins from its wallet: for each ingredient, the item
-    /// the player picked that fits it, else the first carried one that fits. Refused away from
-    /// a station of the recipe, without the coins, or without an ingredient or perk item.
-    /// Nothing is taken here ([`SimWorld::take_stacks`]).
+    /// Plan every ingredient and modifier from the bag plus one local storage chest.
+    /// The full plan, including cumulative quantities, is checked again before completion.
+    #[allow(clippy::too_many_arguments, reason = "one craft request and its local storage")]
     fn ingredients_of(
         &self,
         entity: Entity,
@@ -824,51 +835,34 @@ impl SimWorld {
         picked: &[CraftIngredient],
         perk_items: &[String],
         fee: u32,
+        storage: Option<&[u8; RAW_ID_LEN]>,
     ) -> Result<Vec<Taken>, CraftRefusal> {
         let recipes = &self.content.recipes;
         let Some(player) = self.world.get::<Player>(entity) else {
             return Err(CraftRefusal::Station);
         };
-        if !player
-            .station
-            .as_deref()
-            .is_some_and(|station| recipe.made_at(station))
-        {
+        if !player.station.as_deref().is_some_and(|station| recipe.made_at(station)) {
             return Err(CraftRefusal::Station);
         }
         if player.coins < u64::from(fee) {
             return Err(CraftRefusal::Fee);
         }
-        let Some(gear) = player.gear.as_ref() else {
-            return Err(CraftRefusal::Ingredient);
-        };
-        let mut takes =
-            bag_stacks(gear, recipes, recipe, crafts, picked).ok_or(CraftRefusal::Ingredient)?;
-        for perk_item in perk_items {
-            let needed = takes
-                .iter()
-                .filter(|(item, _, _)| item == perk_item)
-                .map(|(_, quantity, _)| quantity)
-                .sum::<u32>()
-                .saturating_add(crafts);
-            if gear.bag_count(perk_item) < needed {
-                return Err(CraftRefusal::Ingredient);
-            }
-            takes.push((perk_item.clone(), crafts, false));
-        }
-        Ok(takes)
+        let gear = player.gear.as_ref().ok_or(CraftRefusal::Ingredient)?;
+        ingredient_plan(craft_materials(gear, storage), recipes, recipe, crafts, picked, perk_items)
+            .ok_or(CraftRefusal::Ingredient)
     }
 
-    /// Takes the stacks `taken` out of the bag of player `entity` and `fee` coins out of its
-    /// wallet; refused (nothing taken) when the bag or the wallet no longer holds them. The
-    /// stacks taken count for no item change: retail sends one 7048 per item a craft makes
-    /// ([`super::storage_search`]).
+    /// Revalidate the whole plan before taking anything. Use the bag first and the
+    /// still-local storage for the remainder. No other sim action runs between this
+    /// preflight and the removals.
     fn take_stacks(
         &mut self,
         entity: Entity,
         taken: &[Taken],
         fee: u32,
+        storage: Option<[u8; RAW_ID_LEN]>,
     ) -> Result<(), CraftRefusal> {
+        let storage = storage.filter(|chest| self.local_craft_storage(entity) == Some(*chest));
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return Err(CraftRefusal::Ingredient);
         };
@@ -880,19 +874,36 @@ impl SimWorld {
         };
         let mut needed: Vec<(&str, u32)> = Vec::new();
         for (item, quantity, _) in taken {
-            match needed.iter_mut().find(|(known, _)| *known == item.as_str()) {
-                Some((_, sum)) => *sum = sum.saturating_add(*quantity),
+            match needed.iter_mut().find(|(known, _)| known.eq_ignore_ascii_case(item)) {
+                Some((_, sum)) => {
+                    *sum = sum.checked_add(*quantity).ok_or(CraftRefusal::Ingredient)?;
+                }
                 None => needed.push((item.as_str(), *quantity)),
             }
         }
-        if needed
-            .iter()
-            .any(|(item, quantity)| gear.bag_count(item) < *quantity)
-        {
-            return Err(CraftRefusal::Ingredient);
+        let mut removals = Vec::with_capacity(needed.len());
+        for &(item, quantity) in &needed {
+            let bag = gear.bag_count(item);
+            let from_bag = bag.min(quantity);
+            let from_storage = quantity - from_bag;
+            let stored = storage.as_ref().map_or(0, |chest| gear.craft_storage_count(chest, item));
+            if stored < from_storage {
+                tracing::debug!(%item, required = quantity, bag, stored, "craft ingredient unavailable at completion");
+                return Err(CraftRefusal::Ingredient);
+            }
+            removals.push((item, from_bag, from_storage));
         }
-        for (item, quantity, _) in taken {
-            gear.take_as(item, (*quantity, SYNC_CRAFT_USED), ItemReason::Craft);
+        for (item, from_bag, from_storage) in removals {
+            if from_bag > 0 {
+                let taken = gear.take_as(item, (from_bag, SYNC_CRAFT_USED), ItemReason::Craft);
+                debug_assert!(taken, "preflight checked the bag");
+            }
+            if let Some(chest) = storage
+                && from_storage > 0
+            {
+                let taken = gear.take_storage_for_craft(chest, item, from_storage);
+                debug_assert!(taken, "preflight checked the local storage");
+            }
         }
         let (carried, stored) = (gear.carried(), gear.stored_stacks());
         let used: Vec<&str> = needed.iter().map(|(item, _)| *item).collect();
@@ -932,7 +943,7 @@ impl SimWorld {
             let Some(entity) = self.player_by_number(craft.number) else {
                 continue;
             };
-            if let Err(refusal) = self.take_stacks(entity, &craft.taken, craft.fee) {
+            if let Err(refusal) = self.take_stacks(entity, &craft.taken, craft.fee, craft.storage) {
                 tracing::debug!(player = craft.number, recipe = %craft.recipe, ?refusal, "craft failed at its end");
                 self.send_idle(entity, craft.header);
                 continue;
@@ -1082,41 +1093,148 @@ impl SimWorld {
     }
 }
 
-/// Queues the crafting state of `player` with its recipe cooldown counts when `sent` calls for
-/// it: after a change, or at a spawn with counts (retail's login state lists them; with none it
-/// sends no `m_cooldowns`).
-/// The stacks of `gear`'s bag that `crafts` of `recipe` (of `recipes`) take: for each
-/// ingredient, the item of `picked` that fits it, else the first carried one that fits; `None`
-/// when the bag lacks one.
-pub(super) fn bag_stacks(
-    gear: &Gear,
+/// Actual bag stacks plus unlocked stacks of the eligible chest, combined by item ID.
+fn craft_materials(gear: &Gear, storage: Option<&[u8; RAW_ID_LEN]>) -> Vec<(String, u32)> {
+    let mut available: Vec<(String, u32)> = Vec::new();
+    let bag = gear.carried().into_iter()
+        .filter(|item| matches!(item.place, ItemPlace::Bag(_)))
+        .map(|item| (item.item_id, item.quantity));
+    let stored = storage.map_or_else(Vec::new, |chest| gear.craft_storage_materials(chest));
+    for (item, quantity) in bag.chain(stored) {
+        if let Some((_, count)) = available.iter_mut().find(|(id, _)| id.eq_ignore_ascii_case(&item)) {
+            *count = count.saturating_add(quantity);
+        } else {
+            available.push((item, quantity));
+        }
+    }
+    available
+}
+
+/// Reserve from the working snapshot without touching actual holdings.
+fn reserve_material(available: &mut [(String, u32)], item: &str, quantity: u32) -> Option<String> {
+    let (id, remaining) = available.iter_mut().find(|(id, _)| id.eq_ignore_ascii_case(item))?;
+    if *remaining < quantity {
+        return None;
+    }
+    *remaining -= quantity;
+    Some(id.clone())
+}
+
+/// Match compatible positional selections first, then unused compatible explicit entries.
+/// Reserve modifiers and fixed/explicit ingredients before choosing from automatic categories.
+fn ingredient_plan(
+    mut available: Vec<(String, u32)>,
     recipes: &Recipes,
     recipe: &Recipe,
     crafts: u32,
     picked: &[CraftIngredient],
+    perk_items: &[String],
 ) -> Option<Vec<Taken>> {
-    let carried: Vec<String> = gear
-        .carried()
-        .into_iter()
-        .map(|item| item.item_id)
+    let quantities: Vec<u32> = recipe.ingredients.iter()
+        .map(|ingredient| ingredient.quantity.checked_mul(crafts))
+        .collect::<Option<_>>()?;
+    let choices: Vec<Vec<String>> = recipe.ingredients.iter()
+        .map(|ingredient| recipes.items_for(ingredient))
         .collect();
-    recipe
-        .ingredients
-        .iter()
-        .map(|ingredient| {
-            let needed = ingredient.quantity.saturating_mul(crafts);
-            let fits = |item: &&String| recipes.fits(ingredient, item);
-            let chosen = carried
-                .iter()
-                .filter(fits)
-                .find(|item| picked.iter().any(|pick| pick.item == lowercase_crc32(item)))
-                .or_else(|| carried.iter().find(fits))?;
-            let category = matches!(ingredient.kind, IngredientKind::Category(_));
-            (gear.bag_count(chosen) >= needed).then(|| (chosen.clone(), needed, category))
-        })
-        .collect()
+    let mut selected: Vec<Option<String>> = vec![None; choices.len()];
+    let mut used = vec![false; picked.len()];
+    // Fixed recipe entries already identify their item. Match their wire entries before
+    // ambiguous categories so a fixed slot's choice cannot be stolen by another slot.
+    for (index, ingredient) in recipe.ingredients.iter().enumerate() {
+        let IngredientKind::Item(item) = &ingredient.kind else { continue };
+        selected[index] = Some(item.clone());
+        let crc = lowercase_crc32(item);
+        let picked_index = picked.get(index)
+            .filter(|pick| !used[index] && pick.item == crc)
+            .map(|_| index)
+            .or_else(|| picked.iter().enumerate()
+                .position(|(i, pick)| !used[i] && pick.item == crc));
+        if let Some(i) = picked_index {
+            used[i] = true;
+        }
+    }
+    for (index, options) in choices.iter().enumerate() {
+        if selected[index].is_some() {
+            continue;
+        }
+        if let Some(pick) = picked.get(index)
+            && !used[index]
+            && let Some(item) = options.iter().find(|item| lowercase_crc32(item) == pick.item)
+        {
+            selected[index] = Some(item.clone());
+            used[index] = true;
+        }
+    }
+    for (index, options) in choices.iter().enumerate() {
+        if selected[index].is_some() {
+            continue;
+        }
+        if let Some((pick_index, item)) = picked.iter().enumerate().find_map(|(pick_index, pick)| {
+            if used[pick_index] {
+                return None;
+            }
+            options.iter().find(|item| lowercase_crc32(item) == pick.item)
+                .map(|item| (pick_index, item))
+        }) {
+            selected[index] = Some(item.clone());
+            used[pick_index] = true;
+        }
+    }
+    let mut modifiers = Vec::new();
+    for item in perk_items {
+        let Some(id) = reserve_material(&mut available, item, crafts) else {
+            let remaining = available.iter().find(|(id, _)| id.eq_ignore_ascii_case(item))
+                .map_or(0, |(_, count)| *count);
+            tracing::debug!(recipe = %recipe.id, %item, required = crafts, remaining, "craft modifier shortage");
+            return None;
+        };
+        modifiers.push((id, crafts, false));
+    }
+    let mut plan: Vec<Option<Taken>> = vec![None; choices.len()];
+    for (index, ingredient) in recipe.ingredients.iter().enumerate() {
+        let candidate = selected[index].as_deref().or_else(|| {
+            match &ingredient.kind {
+                IngredientKind::Item(item) => Some(item.as_str()),
+                IngredientKind::Category(_) => None,
+            }
+        });
+        let Some(item) = candidate else { continue };
+        let required = quantities[index];
+        let Some(id) = reserve_material(&mut available, item, required) else {
+            let remaining = available.iter().find(|(id, _)| id.eq_ignore_ascii_case(item))
+                .map_or(0, |(_, count)| *count);
+            tracing::debug!(recipe = %recipe.id, ingredient = ?ingredient.kind, %item, required, remaining, "craft ingredient shortage");
+            return None;
+        };
+        plan[index] = Some((id, required, matches!(ingredient.kind, IngredientKind::Category(_))));
+    }
+    // Process constrained categories first; skip matching items without enough units left.
+    let mut automatic: Vec<_> = (0..plan.len()).filter(|&index| plan[index].is_none()).collect();
+    automatic.sort_by_key(|&index| {
+        available.iter().filter(|(item, count)| {
+            *count >= quantities[index] && recipes.fits(&recipe.ingredients[index], item)
+        }).count()
+    });
+    for index in automatic {
+        let ingredient = &recipe.ingredients[index];
+        let required = quantities[index];
+        let chosen = available.iter_mut()
+            .find(|(item, count)| *count >= required && recipes.fits(ingredient, item));
+        let Some((id, count)) = chosen else {
+            let candidates: Vec<_> = available.iter()
+                .filter(|(item, _)| recipes.fits(ingredient, item)).take(12).collect();
+            tracing::debug!(recipe = %recipe.id, ingredient = ?ingredient.kind, required, ?candidates, "craft ingredient category shortage");
+            return None;
+        };
+        *count -= required;
+        plan[index] = Some((id.clone(), required, true));
+    }
+    let mut taken = plan.into_iter().collect::<Option<Vec<_>>>()?;
+    taken.extend(modifiers);
+    Some(taken)
 }
 
+/// Queues the crafting state with the recipe cooldown counts after a change or on spawn.
 fn send_recipe_cooldowns(player: &mut Player, sent: LimitsSent) {
     let changed = player.recipe_cooldowns.take_changed();
     let shown = player.recipe_cooldowns.shown();
@@ -1387,13 +1505,11 @@ mod tests {
             let mut player = world.world.get_mut::<Player>(entity).expect("player");
             player.station = Some(SMELTER.to_owned());
             player.coins = coins;
-            assert!(
-                player
-                    .gear
-                    .as_mut()
-                    .expect("gear")
-                    .add(&ore_item, ore, ItemReason::GmGive)
-            );
+            if ore > 0 {
+                assert!(
+                    player.gear.as_mut().expect("gear").add(&ore_item, ore, ItemReason::GmGive)
+                );
+            }
         }
         (world, entity)
     }
@@ -1404,6 +1520,178 @@ mod tests {
             .get::<Player>(entity)
             .and_then(|player| player.gear.as_ref())
             .map_or(0, |gear| gear.bag_count(item))
+    }
+
+    /// Two overlapping categories reproduce the selection problem with small stacks.
+    fn overlapping_recipe() -> (Recipes, Recipe) {
+        let recipe = Recipe {
+            id: "Test_Overlapping".to_owned(),
+            item: INGOT.to_owned(),
+            quantity: 1,
+            ingredients: vec![
+                Ingredient { kind: IngredientKind::Category("Food".to_owned()), quantity: 1 },
+                Ingredient { kind: IngredientKind::Category("Meat".to_owned()), quantity: 1 },
+            ],
+            stations: vec![SMELTER.to_owned()],
+        };
+        let recipes = Recipes::build(
+            [recipe.clone()],
+            [
+                ("A".to_owned(), "Food,Meat".to_owned()),
+                ("B".to_owned(), "Food,Meat".to_owned()),
+            ],
+        );
+        (recipes, recipe)
+    }
+
+    fn picked_item(item: &str) -> CraftIngredient {
+        CraftIngredient { kind: 1, quantity: 1, item: lowercase_crc32(item) }
+    }
+
+    #[test]
+    fn igw_craft_respects_distinct_selections_for_overlapping_categories() {
+        let (recipes, recipe) = overlapping_recipe();
+        let available = vec![("A".to_owned(), 1), ("B".to_owned(), 1)];
+        let taken = ingredient_plan(
+            available.clone(), &recipes, &recipe, 1, &[picked_item("A"), picked_item("B")], &[],
+        ).expect("the two selected materials are available");
+        assert_eq!(taken, [("A".to_owned(), 1, true), ("B".to_owned(), 1, true)]);
+        assert!(ingredient_plan(
+            available, &recipes, &recipe, 1, &[picked_item("A"), picked_item("A")], &[],
+        ).is_none(), "one unit cannot fill two explicit selections");
+    }
+
+    #[test]
+    fn igw_craft_fallback_skips_insufficient_and_reserved_materials() {
+        let (recipes, mut recipe) = overlapping_recipe();
+        recipe.ingredients[0].quantity = 2;
+        recipe.ingredients[1].kind = IngredientKind::Item("A".to_owned());
+        let available = vec![("A".to_owned(), 1), ("B".to_owned(), 2)];
+        let taken = ingredient_plan(available.clone(), &recipes, &recipe, 1, &[], &[])
+            .expect("fixed A is reserved first, B satisfies the category");
+        assert_eq!(taken, [("B".to_owned(), 2, true), ("A".to_owned(), 1, false)]);
+        let taken = ingredient_plan(
+            available.clone(), &recipes, &recipe, 1, &[picked_item("A")], &[],
+        ).expect("a fixed slot's wire choice is not reused by the category");
+        assert_eq!(taken, [("B".to_owned(), 2, true), ("A".to_owned(), 1, false)]);
+        assert!(ingredient_plan(available, &recipes, &recipe, 1, &[], &["B".to_owned()]).is_none(),
+            "a reserved modifier cannot also satisfy the category");
+    }
+
+    const LOCAL_TOWN: u64 = 10;
+    const DISTANT_TOWN: u64 = 20;
+
+    fn at_smelter_with_storage(
+        bag: u32,
+        local: u32,
+        distant: u32,
+    ) -> (SimWorld, Entity, [u8; RAW_ID_LEN], [u8; RAW_ID_LEN]) {
+        use crate::trading_post::{Settlement, Settlements};
+        let (mut world, entity) = at_the_smelter(bag, COINS);
+        let mut content = (*world.content).clone();
+        content.settlements = Settlements::of(vec![
+            Settlement { id: LOCAL_TOWN, x: 0.0, y: 10.0 },
+            Settlement { id: DISTANT_TOWN, x: 2_000.0, y: 10.0 },
+        ]);
+        world.content = Arc::new(content);
+        let here = settlement_storage(LOCAL_TOWN);
+        let far = settlement_storage(DISTANT_TOWN);
+        let ore = world.content.kits.item(ORE).cloned().expect("ore kit");
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            let gear = player.gear.as_mut().expect("gear");
+            for (chest, quantity) in [(here, local), (far, distant)] {
+                if quantity > 0 {
+                    assert!(gear.store_new(chest, &ore, quantity, (SYNC_CRAFTED, ItemReason::GmGive)));
+                }
+            }
+            gear.take_storage_changes();
+        }
+        assert_eq!(world.local_craft_storage(entity), Some(here));
+        (world, entity, here, far)
+    }
+
+    fn local_ore(world: &SimWorld, entity: Entity, chest: &[u8; RAW_ID_LEN]) -> u32 {
+        world.world.get::<Player>(entity).expect("player").gear.as_ref().expect("gear")
+            .craft_storage_count(chest, ORE)
+    }
+
+    fn start_ingot(world: &mut SimWorld, entity: Entity) {
+        world.craft(entity, NUMBER, lowercase_crc32(INGOT), 1, FEE_PER_CRAFT,
+            &[], &CraftChoice::default(), NOW);
+    }
+
+    #[test]
+    fn igw_craft_combines_bag_and_own_settlement_not_another_town() {
+        let (mut world, entity, here, far) = at_smelter_with_storage(2, 3, 6);
+        start_ingot(&mut world, entity);
+        assert_eq!(world.crafts.len(), 1);
+        assert_eq!(local_ore(&world, entity, &here), 3, "nothing taken at start");
+        assert_eq!(bag_count(&world, entity, ORE), 2);
+        world.crafts_due(NOW + CRAFT_MS);
+        assert_eq!(bag_count(&world, entity, INGOT), 1);
+        assert_eq!(bag_count(&world, entity, ORE), 0);
+        assert_eq!(local_ore(&world, entity, &here), 1);
+        assert_eq!(local_ore(&world, entity, &far), 6);
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        assert_eq!(player.coins, COINS - u64::from(FEE_PER_CRAFT));
+        assert!(player.gear.as_mut().expect("gear").take_storage_changes().contains(&here));
+    }
+
+    #[test]
+    fn igw_craft_works_with_all_materials_in_storage_or_all_in_bag() {
+        for (bag, local, leftover) in [(0, 4, 0), (4, 4, 4)] {
+            let (mut world, entity, here, far) = at_smelter_with_storage(bag, local, 5);
+            start_ingot(&mut world, entity);
+            assert_eq!(world.crafts.len(), 1);
+            world.crafts_due(NOW + CRAFT_MS);
+            assert_eq!(bag_count(&world, entity, INGOT), 1);
+            assert_eq!(bag_count(&world, entity, ORE), 0);
+            assert_eq!(local_ore(&world, entity, &here), leftover);
+            assert_eq!(local_ore(&world, entity, &far), 5);
+        }
+    }
+
+    #[test]
+    fn igw_craft_refuses_materials_in_distant_overflow_storage() {
+        let (mut world, entity, here, far) = at_smelter_with_storage(1, 0, 10);
+        start_ingot(&mut world, entity);
+        assert!(world.crafts.is_empty());
+        assert_eq!(bag_count(&world, entity, ORE), 1);
+        assert_eq!(local_ore(&world, entity, &here), 0);
+        assert_eq!(local_ore(&world, entity, &far), 10);
+        assert_eq!(world.world.get::<Player>(entity).expect("player").coins, COINS);
+    }
+
+    #[test]
+    fn igw_craft_two_pending_requests_cannot_spend_the_same_materials_twice() {
+        let (mut world, entity, here, far) = at_smelter_with_storage(2, 2, 10);
+        start_ingot(&mut world, entity);
+        start_ingot(&mut world, entity);
+        assert_eq!(world.crafts.len(), 2);
+        world.crafts_due(NOW + CRAFT_MS);
+        assert_eq!(bag_count(&world, entity, INGOT), 1);
+        assert_eq!(bag_count(&world, entity, ORE), 0);
+        assert_eq!(local_ore(&world, entity, &here), 0);
+        assert_eq!(local_ore(&world, entity, &far), 10);
+        assert_eq!(world.world.get::<Player>(entity).expect("player").coins, COINS - u64::from(FEE_PER_CRAFT));
+    }
+
+    #[test]
+    fn igw_craft_revalidates_all_quantities_before_taking_anything() {
+        let (mut world, entity, here, far) = at_smelter_with_storage(2, 2, 10);
+        start_ingot(&mut world, entity);
+        assert_eq!(world.crafts.len(), 1);
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            assert!(player.gear.as_mut().expect("gear").take_storage_for_craft(here, ORE, 1));
+        }
+        world.crafts_due(NOW + CRAFT_MS);
+        assert_eq!(bag_count(&world, entity, INGOT), 0);
+        assert_eq!(bag_count(&world, entity, ORE), 2);
+        assert_eq!(local_ore(&world, entity, &here), 1);
+        assert_eq!(local_ore(&world, entity, &far), 10);
+        assert_eq!(world.world.get::<Player>(entity).expect("player").coins, COINS);
     }
 
     #[test]
