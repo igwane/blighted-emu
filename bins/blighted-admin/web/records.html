@@ -6,6 +6,7 @@
   <title>Records · Blighted Emu</title>
   <link rel="stylesheet" href="/web/style.css">
   <script src="/web/theme.js"></script>
+  <script type="importmap">{"imports":{"three":"/web/three.module.min.js"}}</script>
 </head>
 <body class="records-page game">
   <nav class="rail" aria-label="Pages">
@@ -43,6 +44,45 @@
       </section>
       <section class="game-panel records-form" id="record" hidden aria-label="Record">
         <div class="section-head"><h2 id="record-title"></h2><span class="status" id="record-file"></span></div>
+        <section class="item-profile" id="item-profile" aria-label="Item overview" hidden>
+          <div class="item-profile-head"><h3>Item overview</h3><span id="item-profile-status" role="status"></span></div>
+          <div class="item-profile-summary">
+            <div class="item-preview">
+              <div class="item-preview-tabs" role="group" aria-label="Preview mode">
+                <button type="button" id="item-view-2d" aria-pressed="true">2D</button>
+                <button type="button" id="item-view-3d" aria-pressed="false">3D</button>
+              </div>
+              <div id="item-icon-panel" class="item-icon-panel">
+                <img id="item-profile-icon" alt="" hidden>
+                <span id="item-icon-empty">No icon available</span>
+              </div>
+              <div id="item-model-panel" hidden>
+                <div id="item-model-stage" class="item-model-stage"><canvas id="item-model-canvas" hidden aria-label="Interactive 3D model"></canvas><p id="item-model-status" role="status">No 3D model loaded.</p></div>
+                <div class="item-model-actions">
+                  <label class="item-file-button">Open .glb<input id="item-model-file" type="file" accept=".glb,model/gltf-binary" aria-label="Open a local GLB model"></label>
+                  <button type="button" id="item-model-reset" disabled>Reset view</button>
+                </div>
+              </div>
+            </div>
+            <div class="item-profile-main">
+              <h3 id="item-profile-name"></h3>
+              <p id="item-profile-id" class="item-profile-id"></p>
+              <dl class="item-facts" id="item-profile-facts"></dl>
+              <section class="item-market" aria-label="Trading post prices">
+                <h4>Trading post <span>world-wide · open orders</span></h4>
+                <div id="item-profile-market" role="status">Loading market…</div>
+              </section>
+            </div>
+          </div>
+          <details class="item-references" open>
+            <summary id="item-recipe-summary">Crafting recipes</summary>
+            <div id="item-recipe-list"></div>
+          </details>
+          <details class="item-references">
+            <summary id="item-loot-summary">Potential loot sources</summary>
+            <div id="item-loot-list"></div>
+          </details>
+        </section>
         <div class="gm">
           <button type="button" id="save">Save</button>
           <button type="button" class="danger" id="remove">Remove design file</button>

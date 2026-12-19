@@ -21,6 +21,7 @@ use nw_world::script::DesignData;
 use serde::Serialize;
 
 use crate::config::AdminConfig;
+use crate::studio::item_profile::ItemProfileData;
 use crate::places::{Place, places_of_bundle};
 
 /// Edge of one cell of the spawn index, in metres.
@@ -238,6 +239,8 @@ pub struct WorldLayer {
     places: Vec<Place>,
     /// Every item a game master can give, for the gear page.
     items: ItemCatalog,
+    /// Item manufacturing and potential loot relationships from merged content.
+    item_profiles: ItemProfileData,
     /// Validated low-tier raw resources for the IGW market rule selector.
     market_resources: Vec<CatalogItem>,
 }
@@ -291,6 +294,7 @@ impl WorldLayer {
             progression: Progression::default(),
             places: Vec::new(),
             items: ItemCatalog::default(),
+            item_profiles: ItemProfileData::default(),
             market_resources: Vec::new(),
         }
     }
@@ -305,7 +309,7 @@ impl WorldLayer {
             load_client_build(&config.client_build_config).map_err(WorldLayerError::ClientBuild)?;
         let layout = ContentLayout::open(content_dir(), &build)?;
         let world = WorldFile::load(&layout, &config.level)?;
-        let (names, progression, places, items, market_resources) = {
+        let (names, progression, places, items, item_profiles, market_resources) = {
             let bundle = ContentBundle::load(&layout)?;
             let items = ItemCatalog::from_tables(&bundle.tables, &bundle.text);
             let trading = sim::trading_post::TradingCatalog::from_tables(&bundle.tables);
@@ -319,6 +323,7 @@ impl WorldLayer {
                 Progression::of_tables(&bundle.tables),
                 places_of_bundle(&world, &bundle),
                 items,
+                ItemProfileData::from_tables(&bundle.tables),
                 market_resources,
             )
         };
@@ -344,6 +349,7 @@ impl WorldLayer {
             progression,
             places,
             items,
+            item_profiles,
             market_resources,
             ..Self::new(world, names, tiles, config.max_spawns_per_request)
         })
@@ -380,6 +386,11 @@ impl WorldLayer {
     /// Every item a game master can give.
     pub fn items(&self) -> &ItemCatalog {
         &self.items
+    }
+
+    /// Read-only crafting and loot relationships for one item.
+    pub(crate) fn item_profiles(&self) -> &ItemProfileData {
+        &self.item_profiles
     }
 
     /// The tradeable tier-one raw resources eligible for the virtual merchant.

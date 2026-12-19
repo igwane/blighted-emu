@@ -3,7 +3,7 @@
 //! audited actions and world's actual database are used. No shell is invoked.
 
 use std::path::Path;
-use axum::{Extension, Router, extract::State, http::{StatusCode, header},
+use axum::{Extension, Router, extract::{State,Path as UrlPath}, http::{StatusCode, header},
     response::{IntoResponse, Json, Response}, routing::{get, post}};
 use nw_db::{AdminRank, PgPool};
 use nw_world::{capitals::capital_id, settlements::{is_settlement_slice, settlement_wire_id}};
@@ -25,6 +25,7 @@ static WEB_LOCK: Mutex<()> = Mutex::const_new(());
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/staff/market/config", get(config).post(save))
+        .route("/api/staff/market/item-summary/{id}", get(item_summary))
         .route("/api/staff/market/provision", post(provision))
         .route("/api/staff/market/plan", post(plan))
         .route("/api/staff/market/apply", post(apply))
@@ -57,6 +58,36 @@ fn context<'a>(state: &'a AppState, actor: &Actor) -> std::result::Result<Contex
         return Err((StatusCode::CONFLICT, "The sim configuration does not identify this staff world.").into_response());
     }
     Ok(Context {global,world,world_id:staff.world,sim})
+}
+
+/// Read-only, exact global item aggregate; does not expose sellers or require a merchant.
+async fn item_summary(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    UrlPath(id): UrlPath<String>,
+) -> Response {
+    if actor.rank < AdminRank::GameMaster {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(staff) = state.staff.as_ref() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let world = match &staff.store {
+        StaffStore::Postgres { world, .. } => world,
+        #[cfg(test)]
+        StaffStore::Memory(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let layer = state.world.get();
+    let Some(item) = layer.items().items().iter().find(|item| item.id.eq_ignore_ascii_case(&id)) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match nw_db::market_item_summary(world, &item.id).await {
+        Ok(value) => ([(header::CACHE_CONTROL,"no-store")],Json(value)).into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "item market summary");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 fn response(result: Result<Value>) -> Response {

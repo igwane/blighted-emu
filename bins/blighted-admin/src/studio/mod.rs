@@ -6,6 +6,7 @@ pub mod api;
 pub mod apply;
 pub mod catalog;
 pub mod loot;
+pub(crate) mod item_profile;
 pub mod quests;
 
 use std::path::PathBuf;

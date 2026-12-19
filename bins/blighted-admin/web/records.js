@@ -3,6 +3,7 @@
 // override file, or save a new record made from one (admin studio spec sections 7.6, 7.7).
 
 import { errorRows } from '/web/apply.js';
+import { createItemProfile } from '/web/item-profile.js';
 import { CHANGED_TEXT, HTTP_CHANGED, editHeaders } from '/web/design.js';
 import { addFile, changedFields, overrideFile, simulationRequest, treeRows, valueText } from '/web/record-edit.js';
 
@@ -61,6 +62,8 @@ const elements = {
 /** The open record: { kind, folder, id, name, fields, field_names, files }, and the design file it edits. */
 let open = null;
 let editing = null;
+let openRequest = 0;
+const itemProfile = createItemProfile((kind, id) => openRecord(kind, id).catch(fail));
 
 function say(text, isError = false) {
   elements.status.classList.toggle('error', isError);
@@ -204,6 +207,7 @@ function show(record, file) {
     return button;
   }));
   drawFields();
+  itemProfile.show(record.kind === 'item' ? record.id : null, file?.action === 'add');
   elements.simulate.hidden = record.kind !== LOOT_TABLE_KIND;
   elements.simulation.hidden = true;
   elements.questTree.hidden = record.kind !== OBJECTIVE_KIND;
@@ -229,7 +233,9 @@ async function showQuestTree(objective) {
 }
 
 async function openRecord(kind, id) {
+  const request = ++openRequest;
   const record = { kind, ...(await json(`${RECORDS_URL}/${kind}/${encodeURIComponent(id)}`)) };
+  if (request !== openRequest) return;
   const own = record.files.find((file) => file.action === 'override' && file.id.toLowerCase() === id.toLowerCase());
   show(record, own ?? null);
   say(`Opened ${record.id}.`);

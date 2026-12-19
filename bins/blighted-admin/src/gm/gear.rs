@@ -10,12 +10,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use axum::extract::{Path as UrlPath, Query, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::get;
 use axum::{Extension, Router};
 use nw_content::item_catalog::{CatalogItem, ItemCatalog, is_icon_stem};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::access::session::Actor;
 use crate::gm::api::GM_RANK;
@@ -27,6 +28,11 @@ pub const ITEMS_ROUTE: &str = "/api/gm/items";
 pub const ITEM_GROUPS_ROUTE: &str = "/api/gm/item-groups";
 /// `GET`: the PNG icon of one icon name (`/api/gm/item-icons/<icon>`).
 pub const ITEM_ICON_ROUTE: &str = "/api/gm/item-icons/{icon}";
+/// `GET`: exact item details, recipes, loot references, and a model URL when present.
+pub const ITEM_PROFILE_ROUTE: &str = "/api/gm/item-profile/{id}";
+/// `GET`: authorized, locally supplied GLB model for an exact catalog item.
+pub const ITEM_MODEL_ROUTE: &str = "/api/gm/item-models/{id}";
+const MAX_MODEL_BYTES: u64 = 32 * 1024 * 1024;
 /// Items a page has when the query names no size.
 pub const DEFAULT_PER_PAGE: usize = 60;
 /// Most items one page has.
@@ -39,6 +45,8 @@ pub fn gear_routes() -> Router<AppState> {
         .route(ITEMS_ROUTE, get(items))
         .route(ITEM_GROUPS_ROUTE, get(item_groups))
         .route(ITEM_ICON_ROUTE, get(item_icon))
+        .route(ITEM_PROFILE_ROUTE, get(item_profile))
+        .route(ITEM_MODEL_ROUTE, get(item_model))
 }
 
 /// What a page of items asks for; an empty or missing value does not filter.
@@ -297,6 +305,82 @@ async fn item_icon(
     }
 }
 
+/// Models are optional local files alongside the icon folder. Only simple, known item IDs
+/// become filenames; neither arbitrary paths nor file extensions come from requests.
+fn model_path(icons: &Path, id: &str) -> Option<PathBuf> {
+    if id.is_empty() || id.len() > 160
+        || !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(icons.parent()?.join("item-models").join(format!("{}.glb", id.to_ascii_lowercase())))
+}
+
+async fn valid_model_path(icons: Option<&Path>, id: &str) -> Option<PathBuf> {
+    let path = model_path(icons?, id)?;
+    let metadata = tokio::fs::symlink_metadata(&path).await.ok()?;
+    (metadata.is_file() && (12..=MAX_MODEL_BYTES).contains(&metadata.len())).then_some(path)
+}
+
+async fn item_profile(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    UrlPath(id): UrlPath<String>,
+) -> Response {
+    if let Some(refused) = refused(&actor) {
+        return refused;
+    }
+    let layer = state.world.get();
+    let Some(mut item) = layer.items().items().iter()
+        .find(|item| item.id.eq_ignore_ascii_case(&id)).cloned()
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let icons = state.item_icons.as_deref().map(PathBuf::as_path);
+    let exists = match (icons, item.icon.as_deref()) {
+        (Some(dir), Some(icon)) if is_icon_stem(icon) => {
+            tokio::fs::try_exists(icon_file(dir, icon)).await.unwrap_or_default()
+        }
+        _ => false,
+    };
+    if !exists {
+        item.icon = None;
+    }
+    let model_url = valid_model_path(icons, &item.id).await
+        .map(|_| format!("/api/gm/item-models/{}", item.id));
+    let item_id = item.id.clone();
+    let relationships = tokio::task::spawn_blocking(move || layer.item_profiles().relationships(&item_id)).await;
+    match relationships {
+        Ok(data) => ([(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"item": item, "relationships": data, "model_url": model_url}))).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn item_model(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    UrlPath(id): UrlPath<String>,
+) -> Response {
+    if let Some(refused) = refused(&actor) {
+        return refused;
+    }
+    let layer = state.world.get();
+    let Some(item) = layer.items().items().iter().find(|item| item.id.eq_ignore_ascii_case(&id)) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(path) = valid_model_path(state.item_icons.as_deref().map(PathBuf::as_path), &item.id).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match tokio::fs::read(path).await {
+        Ok(bytes) if bytes.starts_with(b"glTF") && bytes.len() as u64 <= MAX_MODEL_BYTES => (
+            [(header::CONTENT_TYPE, "model/gltf-binary"), (header::CACHE_CONTROL, "private, no-store")],
+            bytes,
+        ).into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use axum::body::{Body, to_bytes};
@@ -307,6 +391,15 @@ mod tests {
     use crate::gm::api::tests::{LISTEN, fixture};
     use crate::guard::{ADMIN_HEADER, ADMIN_HEADER_VALUE};
     use crate::server::router;
+
+    #[test]
+    fn item_model_paths_are_local_and_reject_traversal() {
+        let icons = Path::new("/content/item-icons");
+        assert_eq!(model_path(icons, "Iron_SwordT2"), Some(PathBuf::from("/content/item-models/iron_swordt2.glb")));
+        for id in ["../secret", "a/b", "a\\\\b", ".", "x.glb", ""] {
+            assert!(model_path(icons, id).is_none());
+        }
+    }
 
     const SWORD: &str = "1hSwordT2";
     const POTION: &str = "HealthPotionT1";

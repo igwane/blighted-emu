@@ -59,6 +59,10 @@ pub fn asset(name: &str) -> Option<Asset> {
         "editors.js" => (JS, include_str!("../web/editors.js")),
         "records.html" => (HTML, include_str!("../web/records.html")),
         "records.js" => (JS, include_str!("../web/records.js")),
+        "item-profile.js" => (JS, include_str!("../web/item-profile.js")),
+        "item-model.js" => (JS, include_str!("../web/item-model.js")),
+        "GLTFLoader.js" => (JS, include_str!("../web/vendor/three/GLTFLoader.js")),
+        "BufferGeometryUtils.js" => (JS, include_str!("../web/vendor/three/BufferGeometryUtils.js")),
         "record-edit.js" => (JS, include_str!("../web/record-edit.js")),
         "todo.html" => (HTML, include_str!("../web/todo.html")),
         "scripts.html" => (HTML, include_str!("../web/scripts.html")),
@@ -104,6 +108,10 @@ mod tests {
             "slots.js",
             "captures.js",
             "characters.js",
+            "item-profile.js",
+            "item-model.js",
+            "GLTFLoader.js",
+            "BufferGeometryUtils.js",
         ] {
             assert_eq!(asset(script).map(|file| file.content_type), Some(JS));
         }

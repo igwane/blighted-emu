@@ -60,6 +60,26 @@ pub async fn market_admin_status(db: &PgPool) -> Result<Value, DbError> {
     Ok(json!({"totals": totals, "merchants": candidates, "orders": orders, "items": rollup, "purchases": purchases}))
 }
 
+/// The active, world-wide orders of exactly one item. Values are smallest coin units;
+/// null prices mean that no open order exists on that side. No personal data is returned.
+///
+/// # Errors
+///
+/// Returns a database error if the read fails.
+pub async fn market_item_summary(db: &PgPool, item: &str) -> Result<Value, DbError> {
+    let value: Value = sqlx::query_scalar(
+        "SELECT jsonb_build_object(
+            'sell_units', COALESCE(sum(quantity_open) FILTER (WHERE kind=1),0),
+            'buy_units', COALESCE(sum(quantity_open) FILTER (WHERE kind=0),0),
+            'lowest_sell_cents', min(price) FILTER (WHERE kind=1),
+            'highest_buy_cents', max(price) FILTER (WHERE kind=0),
+            'open_orders', count(*))
+         FROM trading_post_contract
+         WHERE status=0 AND expires_at>now() AND quantity_open>0 AND lower(item_id)=lower($1)"
+    ).bind(item).fetch_one(db).await?;
+    Ok(value)
+}
+
 /// Checks that a selected merchant is a never-played character of the permanently
 /// banned account without credentials, created for the virtual market.
 ///
