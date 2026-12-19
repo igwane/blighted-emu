@@ -756,7 +756,14 @@ impl SimWorld {
         let calibrate = tool_efficiency.is_some() && group.is_none() && !single_swing
             && !instanced && mob.is_none() && object.is_none()
             && matches!(gatherable.tradeskill.as_deref(), Some("Logging" | "Mining"));
-        let percent = if calibrate { self.settings.logging_mining_duration_percent } else { 100 };
+        let percent = if calibrate {
+            crate::igw_live_settings::duration_percent(
+                gatherable.tradeskill.as_deref(),
+                self.settings.logging_mining_duration_percent,
+            )
+        } else {
+            100
+        };
         let duration_percent = u64::from(percent);
         let original_duration_ms = duration_ms;
         let duration_ms = if percent > 100 {

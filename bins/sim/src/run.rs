@@ -1121,6 +1121,9 @@ async fn serve_async(
         .map_err(|error| RunError::Metrics(error.to_string()))?;
     tracing::info!(sim = %config.sim_id, world = %config.world_id, level = %config.level, "serving");
     let (world, combat, spawn_ai) = world_parts(&config, &level)?;
+    let _live_settings = crate::igw_live_settings::watch(
+        config.world_id, config.sim_id.to_string(), config.logging_mining_duration_percent,
+    );
     let settings = LoopSettings {
         sim_id: config.sim_id.clone(),
         world_id: config.world_id,

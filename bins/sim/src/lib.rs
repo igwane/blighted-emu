@@ -11,6 +11,7 @@ pub mod forward;
 pub mod gameplay;
 pub mod gateways;
 pub mod instance_link;
+pub mod igw_live_settings;
 pub mod igw_market;
 pub mod invite_rules;
 pub mod login;

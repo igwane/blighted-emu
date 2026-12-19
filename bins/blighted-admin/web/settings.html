@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Settings · Blighted Emu</title>
+  <link rel="stylesheet" href="/web/style.css">
+  <script src="/web/theme.js"></script>
+</head>
+<body class="home-page game">
+  <nav class="rail" aria-label="Pages">
+    <span class="brand">Blighted Emu</span>
+    <a href="/">Home</a>
+    <a href="/live">Live</a>
+    <a href="/live3d">Live 3D</a>
+    <a href="/studio">Studio</a>
+    <a href="/records">Records</a>
+    <a href="/scripts">Scripts</a>
+    <a href="/todo">To-do</a>
+    <a href="/gm">GM</a>
+    <a href="/gear">Gear</a>
+    <a href="/staff">Staff</a>
+    <a href="/market">Market</a>
+    <a href="/settings" aria-current="page">Settings</a>
+    <a href="/web/map.html">Map</a>
+    <a href="/web/captures.html">Captures</a>
+    <span class="bar-end">
+      <span class="status" id="me"></span>
+      <button type="button" id="logout" hidden>Log out</button>
+      <button type="button" class="theme" id="theme"></button>
+    </span>
+  </nav>
+  <main class="work sheet">
+    <h1 class="unseen">World settings</h1>
+    <div class="home-board">
+      <section class="game-panel" aria-label="Gathering settings">
+        <h2>Gathering <span class="status">Live</span></h2>
+        <p class="hint">Set the server duration of new logging and mining actions as a percentage of the original time. 100% is uncalibrated. Leave a field empty to use config/sim.toml. Plants and skinning are unaffected.</p>
+        <form class="gm market-manager-form" id="settings-form">
+          <div class="market-settings">
+            <label for="logging">Logging duration (%)</label>
+            <input id="logging" type="number" min="100" max="200" step="1" disabled>
+            <label for="mining">Mining duration (%)</label>
+            <input id="mining" type="number" min="100" max="200" step="1" disabled>
+            <span>Server fallback</span><strong id="toml-default">—</strong>
+            <label for="reason">Audit reason</label>
+            <input class="wide" id="reason" maxlength="500" required placeholder="e.g. align progress circle" disabled>
+          </div>
+          <div class="market-actions">
+            <button type="submit" id="save" disabled>Save and apply</button>
+            <button type="button" id="reset" disabled>Use TOML defaults</button>
+            <button type="button" id="refresh">Refresh</button>
+          </div>
+        </form>
+        <p id="status" class="status" role="status">Reading settings…</p>
+        <p class="hint" id="desired">Saved values: —</p>
+      </section>
+      <section class="game-panel" aria-label="Simulation acknowledgement">
+        <h2>Sim status <span id="summary" class="status">—</span></h2>
+        <table class="grid">
+          <thead><tr><th>Sim</th><th>Logging</th><th>Mining</th><th>Acknowledgement</th><th>Last seen</th></tr></thead>
+          <tbody id="sims"><tr><td colspan="5">Waiting for sim reports…</td></tr></tbody>
+        </table>
+        <p class="hint">Changes are read every two seconds on this host. Existing gathers keep the timing they started with.</p>
+      </section>
+      <section class="game-panel" aria-label="Other settings">
+        <h2>Other settings</h2>
+        <p class="hint">Only explicitly supported gameplay settings can be changed live. Network endpoints, database connections, credentials and world topology remain outside this editor.</p>
+      </section>
+    </div>
+  </main>
+  <script type="module" src="/web/settings-page.js"></script>
+</body>
+</html>

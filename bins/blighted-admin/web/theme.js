@@ -35,6 +35,13 @@
         market.textContent = 'Market';
         staff.after(market);
       }
+      const market = rail.querySelector('a[href="/market"]');
+      if (market && !rail.querySelector('a[href="/settings"]')) {
+        const settings = document.createElement('a');
+        settings.href = '/settings';
+        settings.textContent = 'Settings';
+        market.after(settings);
+      }
     }
     const button = document.getElementById(BUTTON_ID);
     const label = () => {

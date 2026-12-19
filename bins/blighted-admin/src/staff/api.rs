@@ -124,6 +124,7 @@ pub fn staff_routes() -> Router<AppState> {
         .route(CONTACT_ROUTE, get(contact))
         .route(CLEAR_TOTP_ROUTE, post(clear_totp))
         .merge(crate::staff::market::routes())
+        .merge(crate::staff::live_settings::routes())
 }
 
 /// The query of the reports queue.
