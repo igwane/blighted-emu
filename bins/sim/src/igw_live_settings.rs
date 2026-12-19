@@ -23,18 +23,23 @@ static MINING: AtomicU32 = AtomicU32::new(0);
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LiveSettings {
+    /// Logging duration override (100% is uncalibrated); `None` uses the sim's TOML value.
     pub logging_duration_percent: Option<u32>,
+    /// Mining duration override (100% is uncalibrated); `None` uses the sim's TOML value.
     pub mining_duration_percent: Option<u32>,
 }
 
 /// Actual values (100 = original uncalibrated timing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Effective {
+    /// Effective logging duration as a percentage of the original duration.
     pub logging_duration_percent: u32,
+    /// Effective mining duration as a percentage of the original duration.
     pub mining_duration_percent: u32,
 }
 
 impl LiveSettings {
+    /// Rejects overrides outside the inclusive 100 to 200 percent range.
     pub fn validate(self) -> io::Result<()> {
         for (name, value) in [
             ("logging_duration_percent", self.logging_duration_percent),
@@ -48,6 +53,7 @@ impl LiveSettings {
         Ok(())
     }
 
+    /// Resolves each optional override against the original shared TOML percentage.
     pub const fn effective(self, base: u32) -> Effective {
         Effective {
             logging_duration_percent: match self.logging_duration_percent { Some(value) => value, None => base },
@@ -79,6 +85,8 @@ fn invalid_json(error: serde_json::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
+/// Reads and validates the world's saved overrides. A missing file means no overrides;
+/// other I/O errors, invalid JSON and out-of-range values are returned to the caller.
 pub fn read(world: Uuid) -> io::Result<LiveSettings> {
     let bytes = match std::fs::read(root(world).join("settings.json")) {
         Ok(bytes) => bytes,
@@ -90,6 +98,7 @@ pub fn read(world: Uuid) -> io::Result<LiveSettings> {
     Ok(settings)
 }
 
+/// Validates and atomically saves the world's allowlisted overrides as JSON.
 pub fn save(world: Uuid, settings: LiveSettings) -> io::Result<()> {
     settings.validate()?;
     let bytes = serde_json::to_vec_pretty(&settings).map_err(invalid_json)?;
@@ -99,13 +108,21 @@ pub fn save(world: Uuid, settings: LiveSettings) -> io::Result<()> {
 /// Acknowledgement from a live sim, with a heartbeat to distinguish stopped processes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SimStatus {
+    /// Identifier of the sim process that wrote this acknowledgement.
     pub sim_id: String,
+    /// Unix time in milliseconds of the last acknowledgement or heartbeat.
     pub checked_at_ms: u64,
+    /// Actual duration percentages applied by this sim, including TOML fallbacks.
     pub effective: Effective,
+    /// The last valid override values loaded by this sim.
     pub overrides: LiveSettings,
+    /// Whether the most recent settings read failed; the last valid values remain applied.
     pub read_error: bool,
 }
 
+/// Lists readable sim acknowledgements for this world, ordered by sim ID.
+/// Missing directories return an empty list; unreadable or malformed status files are skipped.
+/// The caller uses the heartbeat timestamp to distinguish fresh from stale acknowledgements.
 pub fn statuses(world: Uuid) -> io::Result<Vec<SimStatus>> {
     let entries = match std::fs::read_dir(root(world).join("sims")) {
         Ok(entries) => entries,
