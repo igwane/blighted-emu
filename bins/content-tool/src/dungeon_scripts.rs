@@ -1100,6 +1100,7 @@ fn build_encounter(
         report.encounters_with_schedule += 1;
     }
     encounter.rewards = spawned_script.rewards().cloned();
+    encounter.participant_tracker = spawned_script.participant_tracker().cloned();
     encounter.map_type = spawned_script.territory();
     if entity.rules.is_some() {
         report.encounters_with_spawner_rules += 1;
@@ -1379,6 +1380,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             spawn_group: None,
             difficulty: None,
             rewards: None,
+            participant_tracker: None,
             map_type: None,
             objectives_component: root.objectives_component.map(u64::from),
             schedule: None,

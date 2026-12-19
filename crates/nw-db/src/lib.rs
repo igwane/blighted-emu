@@ -129,7 +129,9 @@ pub use items::{
     SavedStoredItem, character_inventory, character_items, collect_account_skins,
     save_character_items,
 };
-pub use log_out_state::{SavedAbilityCooldown, SavedLogOutState, SavedVitals};
+pub use log_out_state::{
+    ENDLESS_COOLDOWN_END_US, SavedAbilityCooldown, SavedLogOutState, SavedVitals,
+};
 pub use login_ban::{
     BanKey, BanKind, LoginBanRow, account_login_refused, add_login_ban, login_ban_hit, login_bans,
     remove_login_ban,

@@ -263,6 +263,8 @@ pub(crate) mod tests {
 
     /// Bot runs open hundreds of connections from one address, so the committed file sets no
     /// limit per address; one count serves every worker, so the workers do not share it out.
+    /// More than one worker needs SO_REUSEPORT, which Windows lacks, so the check is Unix-only.
+    #[cfg(unix)]
     #[test]
     fn the_committed_config_has_no_limit_per_address_and_the_workers_keep_it_whole() {
         const LIMIT_PER_IP: usize = 3;

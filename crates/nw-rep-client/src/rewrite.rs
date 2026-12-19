@@ -25,6 +25,10 @@ use nw_messages::facet::{
 };
 use nw_messages::guild_lookup::REQUEST_GET_GUILDS_TYPE_INDEX;
 use nw_messages::player_data::REQUEST_GET_PLAYERS_TYPE_INDEX;
+use nw_messages::points_client::{
+    APPLY_ABILITY_POINTS_TYPE_INDEX, ASSIGN_POOL_POINTS_TYPE_INDEX,
+    CHANGE_MAPPED_ABILITY_TYPE_INDEX, MASTERY_TREE_RESPEC_TYPE_INDEX,
+};
 use nw_messages::{ClientFacetMsg, ClientOptionMsg, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX};
 use nw_reflect::{
     CLIENT_SESSION_LEN, Envelope, EnvelopeError, FramingError, PING_MSG_TYPE_INDEX,
@@ -42,8 +46,10 @@ const TARGET_AT: std::ops::Range<usize> = 0..8;
 /// Where the entity sits in a facet body.
 const ENTITY_AT: std::ops::Range<usize> = 8..FACET_HEADER_LEN;
 
-/// The recorded client message types a window may hold; each is sent with R1 and R2 only.
-pub const RECORDED_TYPES: [u64; 12] = [
+/// The recorded client message types a window may hold; each is sent with R1 and R2 only. The
+/// weapon mastery calls (assign a point, apply the points, map an ability, reset a tree) change
+/// what the weapon can do, so a window replays them as the player made them.
+pub const RECORDED_TYPES: [u64; 16] = [
     RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
     UI_SCREEN_OPENED_TYPE_INDEX,
     SET_OBJECTIVE_AUTO_PIN_TYPE_INDEX,
@@ -56,6 +62,10 @@ pub const RECORDED_TYPES: [u64; 12] = [
     CANCEL_INTERACTION_TYPE_INDEX,
     REQUEST_GET_PLAYERS_TYPE_INDEX,
     REQUEST_GET_GUILDS_TYPE_INDEX,
+    ASSIGN_POOL_POINTS_TYPE_INDEX,
+    APPLY_ABILITY_POINTS_TYPE_INDEX,
+    CHANGE_MAPPED_ABILITY_TYPE_INDEX,
+    MASTERY_TREE_RESPEC_TYPE_INDEX,
 ];
 
 /// The parts of a sent message that keep their recorded bytes and whose meaning is Unknown.
@@ -648,6 +658,31 @@ mod tests {
             Some(MessageClass::Dropped)
         );
         assert_eq!(class_of(nw_messages::facet::EQUIP_ITEM_TYPE_INDEX), None);
+    }
+
+    /// A weapon point a player assigned in the window reaches the server: the mastery calls are
+    /// recorded types, and each goes to a known child target of the player.
+    #[test]
+    fn the_weapon_mastery_calls_are_replayed() {
+        use nw_messages::points_client::{ABILITY_TARGET, PROGRESSION_POINT_TARGET};
+        for (type_index, target) in [
+            (ASSIGN_POOL_POINTS_TYPE_INDEX, PROGRESSION_POINT_TARGET),
+            (APPLY_ABILITY_POINTS_TYPE_INDEX, ABILITY_TARGET),
+            (CHANGE_MAPPED_ABILITY_TYPE_INDEX, ABILITY_TARGET),
+            (MASTERY_TREE_RESPEC_TYPE_INDEX, ABILITY_TARGET),
+        ] {
+            assert_eq!(
+                class_of(type_index),
+                Some(MessageClass::Recorded),
+                "{type_index}"
+            );
+            assert!(
+                CHILD_COMPONENTS
+                    .iter()
+                    .any(|(_, component)| *component == target),
+                "{type_index}"
+            );
+        }
     }
 
     #[test]

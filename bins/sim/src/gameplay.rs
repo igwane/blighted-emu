@@ -119,7 +119,11 @@ pub(crate) mod tests {
     /// each `(line, replacement)` of `changes` applied.
     pub(crate) fn committed_edge_config(folder: &Path, changes: &[(&str, &str)]) -> PathBuf {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let text = std::fs::read_to_string(root.join(COMMITTED_EDGE_CONFIG)).expect("edge.toml");
+        // Normalize CRLF so the `(line, replacement)` patterns below (written with \n) match the
+        // committed file even when git checked it out with Windows line endings.
+        let text = std::fs::read_to_string(root.join(COMMITTED_EDGE_CONFIG))
+            .expect("edge.toml")
+            .replace("\r\n", "\n");
         let sets = root.join("config/remote-config");
         let mut text = text.replace(
             "directory = \"config/remote-config\"",

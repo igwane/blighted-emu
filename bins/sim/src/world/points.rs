@@ -732,9 +732,9 @@ mod tests {
             const TERRITORY: u16 = 12;
             const TERRITORY_ID: &str = "12";
             const POOL: &str = "TerritoryRankBonus_12";
-            /// The pool's points before any standing rank and its cap.
+            /// The pool's points before any standing rank and its retail `PointCap`.
             const INITIAL_POINTS: &str = "1";
-            const POINT_CAP: i64 = 14;
+            const POINT_CAP: i64 = 300;
             /// `TB_GainXP` `MaxLevel`.
             const BONUS_MAX_LEVEL: i64 = 100;
             let mut world = world();
@@ -743,16 +743,23 @@ mod tests {
                 [(0, i64::from(RANK_ONE_XP)), (1, 50)],
                 [(SWORD, 2), (TERRITORY_ID, 2)],
             );
-            progression.points = progression_rules().with_territory_pools(
-                [(POOL, POINT_CAP, Some(INITIAL_POINTS))],
-                [TerritoryBonusRow {
-                    id: TERRITORY_EXPERIENCE_BONUS,
-                    category: Some(TERRITORY_CATEGORY),
-                    max_level: BONUS_MAX_LEVEL,
-                    do_not_spend_point: None,
-                    required_rank: None,
-                }],
-            );
+            /// Retail rank 0 of `Territory_Standing` offers `TB_GainXP`.
+            const FIRST_RANK: i64 = 0;
+            progression.points = progression_rules()
+                .with_territory_pools(
+                    [(POOL, POINT_CAP, Some(INITIAL_POINTS))],
+                    [TerritoryBonusRow {
+                        id: TERRITORY_EXPERIENCE_BONUS,
+                        category: Some(TERRITORY_CATEGORY),
+                        max_level: BONUS_MAX_LEVEL,
+                        do_not_spend_point: None,
+                        required_rank: None,
+                    }],
+                )
+                .with_territory_offers([(
+                    FIRST_RANK,
+                    [Some(TERRITORY_EXPERIENCE_BONUS), None, None, None],
+                )]);
             world.content = Arc::new(PlayerContent {
                 progression,
                 ..PlayerContent::default()
@@ -815,8 +822,11 @@ mod tests {
                     .map(|rank| (rank, STANDING_RANK_XP))
                     .collect(),
             }]);
+            /// Every retail rank of `Territory_Standing` offers `TB_PurchaseHouse`.
+            const FIRST_RANK: i64 = 0;
             progression.points = progression_rules()
-                .with_territory_pools([(POOL, POINT_CAP, None)], [PURCHASE_HOUSE]);
+                .with_territory_pools([(POOL, POINT_CAP, None)], [PURCHASE_HOUSE])
+                .with_territory_offers([(FIRST_RANK, [Some(PURCHASE_HOUSE.id), None, None, None])]);
             let standing = progression
                 .categorical(TERRITORY_ID)
                 .expect("the standing")

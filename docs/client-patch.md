@@ -219,8 +219,8 @@ six exe-side changes, and the seventh (AWS proxy) on Windows only, from the offi
 against build `25810808` and refuses with a clear message when they do not match. It skips the
 rebuild when a marker next to the copy shows the official and patched files are unchanged. Keep
 the signatures and offsets in `patch_client.rs` the same as in `scripts/patch-client.py`. The
-Python tool stays the source of truth for the signatures and still makes the copy by hand; it
-also runs the Lua pop-up patch, which the launcher does not (its Oodle helper is Linux only).
+Python tool stays the source of truth for the signatures and still makes the copy by hand.
+After the exe copy, the launcher also makes the [Lua pop-up patch](#lua-pop-up-patch) itself.
 
 ## Lua pop-up patch
 
@@ -235,6 +235,15 @@ then `~/nw-re/out-charselect/q2-icon/oodle-tool/target/release/oodle-tool`). The
 to `DataStrm-part3.pak.orig`. The content tools read the official paks only: they leave the copy
 out (`nw_formats::pak::PATCHED_PAK_SUFFIX`). `--verify` checks the copy, `--revert` deletes it. Tests:
 `scripts/patch-client-lua.test.sh`.
+
+The launcher makes the same copy before each play, on Windows and on Linux
+(`bins/launcher/src/patch_lua.rs`, `ensure_lua_patched`), with no Python and no `oodle-tool`: it
+reads the entry with the workspace pak reader (`nw-formats`) and its pure-Rust Oodle decoder
+(`nw-oodle`). It finds the `assets` folder next to the `Bin64` folder of the patched client. It
+copies the official pak up to its central directory as a stream, then adds the stored entry, the
+new central directory and the end record, and checks the written copy. A marker
+(`assets/.blighted.lua-patched`) skips the rebuild while both paks are unchanged. Keep the target
+and the signature strings in `patch_lua.rs` the same as in `scripts/patch-client-lua.py`.
 
 ## Seventh change: AWS proxy (`--aws-proxy`)
 
@@ -578,6 +587,8 @@ You need a Windows PC with Steam and New World installed, and the project launch
   pak; `scripts/patch-client-lua.test.sh` tests it on a synthetic pak (`just test-scripts`).
 - `bins/launcher/src/patch_client.rs`: makes the patched copy in the launcher before each play
   (all six exe-side changes, plus the AWS proxy on Windows), with a build-25810808 SHA-256 check.
+- `bins/launcher/src/patch_lua.rs`: makes the Lua-patched pak copy in the launcher before each
+  play, on Windows and on Linux.
 - `bins/launcher/src/aws_proxy.rs`: the loopback proxy (Windows, and Linux with a client patched
   with `--aws-proxy`).
 - `bins/launcher/testdata/proxy-tls.crt` and `proxy-tls-key.pem`: the proxy's own
@@ -589,3 +600,4 @@ You need a Windows PC with Steam and New World installed, and the project launch
 - `<Bin64>/BlightedNewWorld.exe`: the patched client that our launcher runs.
 - `<assets>/DataStrm-part3.blighted.pak` and `DataStrm-part3.pak.orig`: the Lua-patched pak copy
   and the one-time backup of the official pak.
+- `<assets>/.blighted.lua-patched`: the launcher's marker for the Lua-patched pak copy.

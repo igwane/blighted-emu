@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The judge's report: tab-separated lines. The first divergence comes first, then one line per
-//! matched number, then the numbers of one side alone, the states without a number, the server
+//! The judge's report: tab-separated lines. The first divergence comes first, then the counts:
+//! the layer starts retail makes and ours does not (and the other way), the start stamps of ours
+//! that break the stamp rule and the differences of each field; then one line per matched
+//! number, then the numbers of one side alone, the states without a number, the server
 //! messages and streams that did not read, and the parts the bot sends as recorded.
 //!
 //! The report of a run ([`render_run`]) starts with the START DIFFERS mark (design 2.4), the
@@ -13,10 +15,12 @@ use nw_messages::{InputPosition, LayerChange};
 use nw_rep_client::own_state::{OwnState, Unread};
 use nw_rep_client::rewrite::SENT_AS_RECORDED;
 
-use crate::judge::{Field, Judgement, LayerPart, Lone, Pair, Window};
+use crate::judge::{Field, Judgement, LayerPart, Lone, Pair, Stamp, Start, Window};
 
 /// Digits after the point of a place or a gap.
 const METRE_DIGITS: usize = 3;
+/// Digits after the point of a speed in m/s.
+const SPEED_DIGITS: usize = 2;
 /// What the report writes for a value a side does not have.
 const NONE: &str = "-";
 /// A shift the report shows and does not hide (movement note section 11).
@@ -69,6 +73,10 @@ pub struct EchoValue {
 pub struct RunNotes {
     /// The GM lines sent before the window.
     pub gm_lines: Vec<String>,
+    /// The retail records of the lead-in inputs sent after the GM lines.
+    pub lead_in: Vec<u32>,
+    /// The tree calls sent after the lead-in (`crate::tree`), in order.
+    pub tree_calls: Vec<String>,
     /// The setup items no GM line matched.
     pub cannot_yet: Vec<String>,
     /// The start fields that differ (design 2.4); the run is then not judged.
@@ -122,6 +130,12 @@ fn write_run(out: &mut String, notes: &RunNotes, judged: Option<Judged<'_>>) -> 
     }
     for line in &notes.gm_lines {
         writeln!(out, "gm line sent	{line}")?;
+    }
+    for record in &notes.lead_in {
+        writeln!(out, "lead-in sent\trecord {record}")?;
+    }
+    for call in &notes.tree_calls {
+        writeln!(out, "tree call sent\t{call}")?;
     }
     for item in &notes.cannot_yet {
         writeln!(out, "cannot yet	{item}")?;
@@ -208,8 +222,46 @@ fn write_report(
     )?;
     writeln!(
         out,
+        "starts missing\t{}\t{}",
+        judgement.missing_starts.len(),
+        start_list(&judgement.missing_starts)
+    )?;
+    writeln!(
+        out,
+        "starts extra\t{}\t{}",
+        judgement.extra_starts.len(),
+        start_list(&judgement.extra_starts)
+    )?;
+    writeln!(
+        out,
+        "stamps off\t{}\t{}",
+        judgement.stamps.len(),
+        stamp_list(&judgement.stamps)
+    )?;
+    let by_field: Vec<String> = judgement
+        .differences_by_field()
+        .into_iter()
+        .map(|(field, count)| format!("{} {count}", field_name(field)))
+        .collect();
+    writeln!(out, "differences by field\t{}", by_field.join(", "))?;
+    for speed in &judgement.speeds {
+        writeln!(
+            out,
+            "speed\tL0 {} L1 {}\tretail {} ms\tretail {:.SPEED_DIGITS$} m/s\t\
+             ours {:.SPEED_DIGITS$} m/s\tgap {:+.SPEED_DIGITS$} m/s",
+            optional(speed.base),
+            optional(speed.arms),
+            speed.retail_ms,
+            speed.retail_mps,
+            speed.ours_mps,
+            speed.ours_mps - speed.retail_mps
+        )?;
+    }
+    writeln!(
+        out,
         "n\tretail t+ms\tours t+ms\tsent retail/ours\tL0 retail/ours\tL1 retail/ours\t\
-         L2 retail/ours\tL3 retail/ours\tpos gap m\trotation equal\tteleport retail/ours\tdiffers"
+         L2 retail/ours\tL3 retail/ours\tpos gap m\trotation equal\tteleport retail/ours\tdiffers\t\
+         place retail/ours"
     )?;
     for pair in &judgement.pairs {
         write_pair(out, pair)?;
@@ -266,13 +318,16 @@ fn write_pair(out: &mut String, pair: &Pair) -> std::fmt::Result {
         .iter()
         .map(|field| field_name(*field))
         .collect();
+    let places = |kept: Option<InputPosition>| kept.map_or_else(|| NONE.to_owned(), place);
     writeln!(
         out,
-        "\t{gap}\t{}\t{}/{}\t{}",
+        "\t{gap}\t{}\t{}/{}\t{}\t{}/{}",
         retail.kept.rotation == ours.kept.rotation,
         optional(retail.kept.teleport),
         optional(ours.kept.teleport),
-        differs.join(",")
+        differs.join(","),
+        places(retail.kept.place),
+        places(ours.kept.place)
     )
 }
 
@@ -354,6 +409,37 @@ fn place(at: InputPosition) -> String {
     )
 }
 
+/// Starts as `number:Llayer=state/sequence`.
+fn start_list(starts: &[Start]) -> String {
+    let items: Vec<String> = starts
+        .iter()
+        .map(|start| {
+            format!(
+                "{:04x}:L{}={}/{}",
+                start.number,
+                start.layer,
+                optional(start.state),
+                optional(start.sequence)
+            )
+        })
+        .collect();
+    items.join(" ")
+}
+
+/// Stamps as `number:Llayer@started`.
+fn stamp_list(stamps: &[Stamp]) -> String {
+    let items: Vec<String> = stamps
+        .iter()
+        .map(|stamp| {
+            format!(
+                "{:04x}:L{}@{:04x}",
+                stamp.number, stamp.layer, stamp.started
+            )
+        })
+        .collect();
+    items.join(" ")
+}
+
 fn lone_list(lones: &[Lone]) -> String {
     let items: Vec<String> = lones
         .iter()
@@ -412,7 +498,16 @@ mod tests {
             lines[3],
             format!("FIRST DIVERGENCE\tn=0100\tL0 state\tretail {WALK}\tours {RUN}")
         );
-        assert!(text.contains("\tL0 state\n"), "{text}");
+        assert!(
+            text.contains("\tL0 state\t-/-\n"),
+            "the row ends in both places"
+        );
+        assert!(text.contains("starts missing\t0\t\n"), "{text}");
+        assert!(text.contains("stamps off\t0\t\n"), "{text}");
+        assert!(
+            text.contains("differences by field\tL0 state 1\n"),
+            "{text}"
+        );
         assert!(text.contains("Unknown: sent as recorded\t"));
     }
 

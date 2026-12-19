@@ -71,8 +71,9 @@ pub struct Settings {
     forgotten: Vec<String>,
 }
 
-/// A store of launcher tokens outside the settings file, one per saved server.
-pub trait TokenVault {
+/// A store of launcher tokens outside the settings file, one per saved server. `Send` so the
+/// launcher session, which the shared state moves between threads, can hold one.
+pub trait TokenVault: Send {
     /// The token saved for `server`, if any.
     fn read(&self, server: &str) -> Result<Option<String>, String>;
     /// Saves `token` for `server`, replacing an older one.
@@ -88,15 +89,41 @@ fn vault_key(server: &str) -> String {
 }
 
 /// The token vault of this system: the Windows Credential Manager on Windows; none elsewhere,
-/// where the tokens stay in the owner-only settings file.
-fn platform_vault() -> Option<&'static dyn TokenVault> {
+/// where the tokens stay in the owner-only settings file. Boxed, so the session can hold it and
+/// its tests can put a vault in memory in its place.
+pub(crate) fn platform_vault() -> Option<Box<dyn TokenVault>> {
     #[cfg(windows)]
     {
-        Some(&crate::credential_vault::CredentialVault)
+        Some(Box::new(crate::credential_vault::CredentialVault))
     }
     #[cfg(not(windows))]
     {
         None
+    }
+}
+
+/// A token vault in memory, as the Windows Credential Manager is to the launcher. The tests of
+/// the launcher and the session use it so they never touch the real credential store.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct MemoryVault(std::cell::RefCell<std::collections::HashMap<String, String>>);
+
+#[cfg(test)]
+impl TokenVault for MemoryVault {
+    fn read(&self, server: &str) -> Result<Option<String>, String> {
+        Ok(self.0.borrow().get(server).cloned())
+    }
+
+    fn write(&self, server: &str, token: &str) -> Result<(), String> {
+        self.0
+            .borrow_mut()
+            .insert(server.to_owned(), token.to_owned());
+        Ok(())
+    }
+
+    fn forget(&self, server: &str) -> Result<(), String> {
+        self.0.borrow_mut().remove(server);
+        Ok(())
     }
 }
 
@@ -279,18 +306,15 @@ impl Settings {
     /// Reads the settings; a missing file gives the defaults. On Windows the tokens come from the
     /// Windows Credential Manager.
     pub fn load(path: &Path) -> Result<Self, SettingsError> {
-        Self::load_with(path, platform_vault())
-    }
-
-    /// Writes the settings, creating the folder. On Unix only the owner can read the file. On
-    /// Windows the tokens go to the Windows Credential Manager, not into the file.
-    pub fn save(&self, path: &Path) -> Result<(), SettingsError> {
-        self.save_with(path, platform_vault())
+        Self::load_with(path, platform_vault().as_deref())
     }
 
     /// Reads the settings, with the tokens from `vault` when there is one. A token still in the
     /// file (from an older launcher) is kept, and moves to the vault at the next save.
-    fn load_with(path: &Path, vault: Option<&dyn TokenVault>) -> Result<Self, SettingsError> {
+    pub(crate) fn load_with(
+        path: &Path,
+        vault: Option<&dyn TokenVault>,
+    ) -> Result<Self, SettingsError> {
         let mut settings = Self::read_file(path)?;
         if let Some(vault) = vault {
             for profile in &mut settings.profiles {
@@ -307,9 +331,14 @@ impl Settings {
         Ok(settings)
     }
 
-    /// Writes the settings. With a `vault`, every saved server's token is written to it (a server
-    /// with no token, or a removed one, has its token deleted) and the file holds no token.
-    fn save_with(&self, path: &Path, vault: Option<&dyn TokenVault>) -> Result<(), SettingsError> {
+    /// Writes the settings, creating the folder. On Unix only the owner can read the file. With a
+    /// `vault` (the Windows Credential Manager), every saved server's token is written to it (a
+    /// server with no token, or a removed one, has its token deleted) and the file holds no token.
+    pub(crate) fn save_with(
+        &self,
+        path: &Path,
+        vault: Option<&dyn TokenVault>,
+    ) -> Result<(), SettingsError> {
         let Some(vault) = vault else {
             return self.write_file(path);
         };
@@ -493,7 +522,7 @@ mod tests {
     fn save_then_load_round_trips() {
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path().join(SETTINGS_DIR).join(SETTINGS_FILE);
-        sample().save(&path).expect("save");
+        sample().save_with(&path, None).expect("save");
         assert_eq!(Settings::load(&path).expect("load"), sample());
     }
 
@@ -513,7 +542,7 @@ mod tests {
         std::fs::write(&path, "{}").expect("old file");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(WORLD_READABLE_MODE))
             .expect("open rights");
-        sample().save(&path).expect("save");
+        sample().save_with(&path, None).expect("save");
         let mode = std::fs::metadata(&path)
             .expect("metadata")
             .permissions()
@@ -545,7 +574,7 @@ mod tests {
             loaded.profiles[0].name, "Test world",
             "it takes the server's name"
         );
-        loaded.save(&path).expect("save");
+        loaded.save_with(&path, None).expect("save");
         let written: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
         for older in ["server", "launcher_token"] {
@@ -563,28 +592,6 @@ mod tests {
             Settings::load(&path),
             Err(SettingsError::Parse { .. })
         ));
-    }
-
-    /// A token vault in memory, as the Windows Credential Manager is to the launcher.
-    #[derive(Default)]
-    struct MemoryVault(std::cell::RefCell<std::collections::HashMap<String, String>>);
-
-    impl TokenVault for MemoryVault {
-        fn read(&self, server: &str) -> Result<Option<String>, String> {
-            Ok(self.0.borrow().get(server).cloned())
-        }
-
-        fn write(&self, server: &str, token: &str) -> Result<(), String> {
-            self.0
-                .borrow_mut()
-                .insert(server.to_owned(), token.to_owned());
-            Ok(())
-        }
-
-        fn forget(&self, server: &str) -> Result<(), String> {
-            self.0.borrow_mut().remove(server);
-            Ok(())
-        }
     }
 
     /// A vault that refuses every call.

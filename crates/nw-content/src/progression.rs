@@ -23,6 +23,11 @@ use nw_formats::objectstream::lowercase_crc32;
 use crate::Tables;
 use crate::character_points::CharacterPoints;
 
+/// The prefix of a wire id written in hex.
+const HEX_PREFIX: &str = "0x";
+/// The radix of a wire id written in hex.
+const HEX_RADIX: u32 = 16;
+
 /// The level table (`javelindata_xpamountsbylevel`).
 pub const LEVEL_TABLE: &str = "XPLevels";
 /// What the shown level adds to the zero-based level.
@@ -578,6 +583,17 @@ impl Progression {
             self.others
                 .iter()
                 .find(|other| other.id.eq_ignore_ascii_case(id))
+        })
+    }
+
+    /// The categorical progression named by `word`: its id (any case), or its wire id as `0x`
+    /// and hex digits (a ledger carries only the wire id).
+    pub fn categorical_by_word(&self, word: &str) -> Option<&Mastery> {
+        self.categorical(word).or_else(|| {
+            let digits = word
+                .strip_prefix(HEX_PREFIX)
+                .or_else(|| word.strip_prefix(&HEX_PREFIX.to_ascii_uppercase()))?;
+            self.categorical_by_crc(u32::from_str_radix(digits, HEX_RADIX).ok()?)
         })
     }
 
@@ -1328,6 +1344,22 @@ pub(crate) mod tests {
                 .map(|found| found.id.as_str()),
             Some(AZOTH_PROGRESSION)
         );
+        let wire_id = format!("{:#010x}", azoth.crc);
+        for word in [
+            wire_id.as_str(),
+            &wire_id.to_ascii_uppercase(),
+            AZOTH_PROGRESSION,
+        ] {
+            assert_eq!(
+                progression
+                    .categorical_by_word(word)
+                    .map(|found| found.id.as_str()),
+                Some(AZOTH_PROGRESSION),
+                "{word}"
+            );
+        }
+        assert!(progression.categorical_by_word("0xnothex").is_none());
+        assert!(progression.categorical_by_word("0x00000001").is_none());
         assert_eq!(progression.categoricals().count(), 3);
         assert_eq!(progression.respec_cost(9), 0);
         assert_eq!(progression.respec_cost(10), 6);

@@ -710,6 +710,22 @@ pub(crate) enum TaskKind {
 }
 
 impl TaskKind {
+    /// Whether a task of the kind is done at its start ([`ObjectiveRun::activate`]): it sets or
+    /// clears an achievement, removes or gives an item, fires a game event, or waits for
+    /// nothing.
+    pub(crate) fn ends_at_start(&self) -> bool {
+        matches!(
+            self,
+            Self::UnlockAchievement(_)
+                | Self::LockAchievement(_)
+                | Self::TemporaryUnlock(_)
+                | Self::RemoveItem { .. }
+                | Self::GiveItem { .. }
+                | Self::TriggerGameEvent(_)
+                | Self::Empty
+        )
+    }
+
     /// The name of the kind (`KillContribution`), without what it waits for.
     pub(crate) fn name(&self) -> String {
         format!("{self:?}")
@@ -1434,17 +1450,14 @@ fn kind_of(row: &TaskRow, volume_tags: &HashSet<String>) -> TaskKind {
             (None, Some(tag)) => TaskKind::Interact { tag, count },
             (None, None) => TaskKind::Empty,
         },
-        // A carried item that a container or a mob drops is waited for as an item task; one
-        // without a drop is given at the start. Both go back when the quest ends.
+        // The carried item is given at the task's start, also for a row with a
+        // `ChestDropProbability`, and goes back when the quest ends. Observed in 21 retail
+        // captures of such rows (`factionintro_marauders_vector`, `c91_fq_03_vector`,
+        // `04a_side04_03_tohuntsman`, `1605_0501_miraclesmadness` and others): the task never
+        // showed as active; it was complete in the same record as its start (the accept, or
+        // the end of the sibling before it), with no container opened.
         "taskgiveandtakeitem" => match filled(&row.item_name) {
             None => TaskKind::Empty,
-            Some(item) if chest().is_some() || drop().is_some() => TaskKind::HaveItems {
-                item,
-                count,
-                returned: true,
-                drop: drop(),
-                chest: chest(),
-            },
             Some(item) => TaskKind::GiveItem {
                 item,
                 count,
@@ -2090,6 +2103,33 @@ impl ObjectiveRun {
         })
     }
 
+    /// Starts again each waiting task of the run whose kind is done at its start
+    /// ([`TaskKind::ends_at_start`]) at `now_ms`, and gives what that does. Only a run saved
+    /// while such a task waited holds one: a `TaskGiveAndTakeItem` with a container chance
+    /// waited for a container before it gave its item at its start (the vector note of
+    /// `FactionIntro_Syndicate_Vector`, live 2026-12-16).
+    pub fn start_waiting_starts(&mut self, now_ms: u64) -> Vec<Effect> {
+        let waiting: Vec<usize> = self
+            .tree
+            .tasks
+            .iter()
+            .zip(&self.states)
+            .enumerate()
+            .filter(|(_, (task, state))| {
+                matches!(state, TaskState::Active { .. }) && task.kind.ends_at_start()
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let mut effects = Vec::new();
+        for index in waiting {
+            // An earlier start may have ended this task's container and the task with it.
+            if matches!(self.states[index], TaskState::Active { .. }) {
+                self.activate(index, now_ms, &mut effects);
+            }
+        }
+        effects
+    }
+
     /// The run of the open-world quest of `owner`: its progress log lines name it
     /// ([`ObjectiveRun::start_owned`]).
     #[must_use]
@@ -2620,9 +2660,9 @@ impl ObjectiveRun {
     }
 
     /// Whether a task of the run, waiting or not, drops item `item` (any case) from the
-    /// containers the player opens. Client rows of `1605_0501_miraclesmadness`:
-    /// `HaveAndReturn_3_CharmionsJournal` drops nothing; each of its sibling tasks
-    /// `GiveAndTake_CharmionJournalA..C` drops one journal from a container after its lore note.
+    /// containers the player opens. Client rows of `16_Side_29_BathSalts`:
+    /// `16_Side_29_BathSalts_2a_collectsalts_kill` drops its sand from the ghosts only; its
+    /// sibling `16_Side_29_BathSalts_2b_collectsalts_loot` drops the same sand from containers.
     pub(crate) fn drops_from_containers(&self, item: &str) -> bool {
         self.tree.tasks.iter().any(|task| match &task.kind {
             TaskKind::HaveItems {
@@ -3523,34 +3563,68 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_carried_item_is_given_or_dropped_and_goes_back_at_the_end() {
+    fn a_carried_item_is_given_at_its_start_and_goes_back_at_the_end() {
+        // Retail rows of `FactionIntro_Syndicate_Vector`; the note task's
+        // `ChestDropProbability` 100 does not make it wait for a container (retail
+        // `factionintro_marauders_vector`: the same rows were complete at the accept).
+        const NOTE: &str = "MI_SummonsNote";
         let rows = vec![
-            container("Root", "SimpleTaskContainer", &["Letter", "Relic"]),
-            with_item("Letter", "TaskGiveAndTakeItem", "1612_0201_MalatestaLetter"),
+            container(
+                "Root",
+                "SimpleTaskContainer",
+                &["TransportNote", "HaveNote"],
+            ),
             TaskRow {
-                item_drop_vc: Some("Bandit".to_owned()),
-                item_drop_probability: Some(100),
-                ..with_item("Relic", "TaskGiveAndTakeItem", "1605_0301_BlessedRelic")
+                chest_drop_probability: Some(100),
+                enforce_location: true,
+                ..with_item("TransportNote", "TaskGiveAndTakeItem", NOTE)
             },
+            with_item("HaveNote", "TaskHaveAndReturnItems", NOTE),
         ];
         let tree = Arc::new(TaskBook::new(rows).tree("Root").expect("tree"));
-        let (run, effects) = ObjectiveRun::start(Arc::clone(&tree), 0);
-        assert!(effects.contains(&Effect::GiveItem("1612_0201_MalatestaLetter".to_owned(), 1)));
-        assert_eq!(
-            run.kill_drops("Bandit_Thug", &[], &[]),
-            [("1605_0301_BlessedRelic".to_owned(), 100)],
-            "into the loot bag of the kill"
-        );
+        let (mut run, effects) = ObjectiveRun::start(Arc::clone(&tree), 0);
+        assert!(effects.contains(&Effect::GiveItem(NOTE.to_owned(), 1)));
+        assert!(run.is_done("TransportNote"), "done at its start");
+        assert!(run.chest_drops().is_empty(), "no container drop");
+        assert!(!run.finished(), "the note is not in the bag yet");
+        run.sync_held(&[(NOTE, 1, false)], 0);
+        assert!(run.finished(), "the given note is held");
+        assert!(tree.returned_items().contains(&(NOTE.to_owned(), 1)));
+    }
+
+    #[test]
+    fn a_resumed_run_gives_the_item_of_a_give_task_a_save_left_waiting() {
+        // A save from before the give-at-start fix holds the vector note task as waiting.
+        const NOTE: &str = "MI_SummonsNote";
+        /// The root and its two tasks.
+        const ROOT_AND_TWO_TASKS: usize = 3;
+        let rows = vec![
+            container(
+                "Root",
+                "SimpleTaskContainer",
+                &["TransportNote", "HaveNote"],
+            ),
+            with_item("TransportNote", "TaskGiveAndTakeItem", NOTE),
+            with_item("HaveNote", "TaskHaveAndReturnItems", NOTE),
+        ];
+        let tree = Arc::new(TaskBook::new(rows).tree("Root").expect("tree"));
+        let waiting = QuestTask::Active {
+            progress: 0,
+            due_in_ms: None,
+        };
+        let saved = QuestRun {
+            tasks: vec![waiting; ROOT_AND_TWO_TASKS],
+            listed: Vec::new(),
+            mission: None,
+        };
+        let mut run = ObjectiveRun::resume(Arc::clone(&tree), &saved, 0).expect("fits");
+        let effects = run.start_waiting_starts(0);
+        assert!(effects.contains(&Effect::GiveItem(NOTE.to_owned(), 1)));
+        assert!(run.is_done("TransportNote"));
+        assert!(!run.is_done("HaveNote"), "a waiting item task still waits");
         assert!(
-            run.quest_drops("Bandit_Thug", &[], &[]).is_empty(),
-            "not at a skinning"
-        );
-        assert_eq!(
-            tree.returned_items(),
-            [
-                ("1612_0201_MalatestaLetter".to_owned(), 1),
-                ("1605_0301_BlessedRelic".to_owned(), 1)
-            ]
+            run.start_waiting_starts(0).is_empty(),
+            "a done give task gives nothing again"
         );
     }
 
@@ -4325,31 +4399,34 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_item_that_a_later_sibling_drops_from_containers_comes_from_containers() {
-        // Client rows of `1605_0501_miraclesmadness`: the journal count drops nothing; the
-        // journal task after the lore note drops one from a container.
-        const JOURNAL: &str = "1651_0101_CharmionsJournal";
+    fn an_item_that_a_sibling_drops_from_containers_comes_from_containers() {
+        // Client rows of `16_Side_29_BathSalts`: the kill row drops its sand from the ghosts
+        // only; its hidden sibling drops the same sand from containers in the same place.
+        const SAND: &str = "16_Side_29_EmbalmingSand";
+        const COUNT: i64 = 5;
+        const PLACE: &str = "phantomtree_30310";
         let rows = vec![
-            container("Root", "SimpleTaskContainer", &["Count", "JournalA"]),
+            container("Root", "SimpleTaskContainer", &["Kill", "Loot"]),
             TaskRow {
-                target_qty: Some(3),
-                ..with_item("Count", "TaskHaveAndReturnItems", JOURNAL)
+                target_qty: Some(COUNT),
+                item_drop_vc: Some("Ghost_Charred_16BS03b_Minion".to_owned()),
+                item_drop_probability: Some(100),
+                poi_tag: Some(PLACE.to_owned()),
+                enforce_location: true,
+                ..with_item("Kill", "TaskHaveAndReturnItems", SAND)
             },
-            container("JournalA", "ConsecutiveTaskContainer", &["Lore", "Take"]),
-            with_item("Lore", "TaskAchievement", "Lore_unlock_Title_15_01"),
             TaskRow {
-                chest_drop_probability: Some(100),
-                ..with_item("Take", "TaskGiveAndTakeItem", JOURNAL)
+                target_qty: Some(COUNT),
+                chest_drop_probability: Some(20),
+                poi_tag: Some(PLACE.to_owned()),
+                enforce_location: true,
+                ..with_item("Loot", "TaskHaveAndReturnItems", SAND)
             },
         ];
         let tree = Arc::new(TaskBook::new(rows).tree("Root").expect("tree"));
         let (run, _) = ObjectiveRun::start(tree, 0);
-        assert!(
-            run.chest_drops().is_empty(),
-            "the journal task waits for its lore note"
-        );
-        assert!(run.drops_from_containers(&JOURNAL.to_lowercase()));
-        assert!(!run.drops_from_containers("Lore_unlock_Title_15_01"));
+        assert!(run.drops_from_containers(&SAND.to_lowercase()));
+        assert!(!run.drops_from_containers("16_Side_29_BathSalts_2a_collectsalts_kill"));
     }
 
     #[test]
@@ -5814,40 +5891,6 @@ pub(crate) mod tests {
         assert!(effects.contains(&Effect::RemoveItem("1hSwordT2_FTUE".to_owned(), 1)));
     }
 
-    /// The messages and fields of the debug lines written while a test runs.
-    #[derive(Default)]
-    struct Lines(std::sync::Mutex<Vec<String>>);
-
-    impl tracing::Subscriber for Lines {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn event(&self, event: &tracing::Event<'_>) {
-            struct Text(String);
-            impl tracing::field::Visit for Text {
-                fn record_debug(
-                    &mut self,
-                    field: &tracing::field::Field,
-                    value: &dyn std::fmt::Debug,
-                ) {
-                    self.0.push_str(&format!(" {}={value:?}", field.name()));
-                }
-            }
-            let mut text = Text(String::new());
-            event.record(&mut text);
-            if let Ok(mut lines) = self.0.lock() {
-                lines.push(text.0);
-            }
-        }
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
-    }
-
     #[test]
     fn an_owned_run_logs_each_task_change_once_and_an_uncounted_event() {
         const PLAYER: u64 = 9;
@@ -5864,7 +5907,7 @@ pub(crate) mod tests {
             },
         ];
         let tree = Arc::new(ObjectiveTree::build(&rows, "Root").expect("tree"));
-        let lines = Arc::new(Lines::default());
+        let lines = Arc::new(crate::log_lines::Lines::default());
         let kill = |vitals_id| Event::Killed {
             vitals_id,
             categories: &[],
@@ -5884,7 +5927,7 @@ pub(crate) mod tests {
             run.event(kill("Wolf"), NOW);
             assert!(run.finished());
         });
-        let lines = lines.0.lock().expect("lines").clone();
+        let lines = lines.taken();
         let of = |task: &str, change: &str| {
             lines
                 .iter()

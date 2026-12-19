@@ -20,7 +20,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use crate::loop_clock::{LoopPart, LoopTally, Sched, THREAD_SCHEDSTAT, schedstat};
+#[cfg(unix)]
+use crate::loop_clock::schedstat;
+use crate::loop_clock::{LoopPart, LoopTally, Sched, THREAD_SCHEDSTAT};
 
 /// Ticks kept to write before a late one (our choice: about 0.2 s of ticks).
 const RING: usize = 6;
@@ -35,6 +37,7 @@ const LONG_WORK_US: u64 = 25_000;
 const LATE_START_US: u64 = 16_667;
 const NANOS_PER_MICRO: u64 = 1_000;
 /// Bytes read of a `schedstat` line.
+#[cfg(unix)]
 const SCHEDSTAT_BYTES: usize = 96;
 /// The usual length of a trace line, bytes.
 const LINE_BYTES: usize = 900;

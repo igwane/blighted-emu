@@ -28,6 +28,15 @@ test-scripts:
     scripts/patch-client-lua.test.sh
     scripts/launcher-release-manifest.test.sh
     scripts/realm-data.test.sh
+    scripts/sim-tests.test.sh
+
+# Run the sim tests of the fast group (cargo-nextest, capped); a filter narrows it.
+test-sim-fast filter="all()":
+    scripts/sim-tests.sh fast '{{filter}}'
+
+# Run the sim tests of the slow group (real level and retail data), walk map off and on.
+test-sim-slow filter="all()":
+    scripts/sim-tests.sh slow '{{filter}}'
 
 # Start a local test world (edge-http on 8443, director, 1 to 8 sims, gateway) and the live
 # panel; 4 sims hold 16,000 players. Ctrl-C stops all. Build with `cargo build --release` and

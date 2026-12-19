@@ -7,8 +7,9 @@
 //! lowercase name (`FUN_14280a040` asks an object for the number by name and splits it into a
 //! 32-bit word and a bit). The rule gives the numbers of the ability keys (`ability1` 402,
 //! `ability2` 115, `ability3` 139) and of every other input number known from retail records:
-//! `dodge_depressed` 67, `autorun` 88, `aim_draw` 126 (block), `attack_primary_hold` 191,
-//! `toggleFishingBaitWindow` 265, `fishing_activate` 305, `walk` 313, `prone_toggle` 331.
+//! `dodge_depressed` 67, `autorun` 88, `aim_draw` 126 (aim), `attack_primary_hold` 191,
+//! `toggleFishingBaitWindow` 265, `fishing_activate` 305, `walk` 313, `prone_toggle` 331,
+//! `block_depressed` 466 (block).
 
 use std::collections::BTreeSet;
 

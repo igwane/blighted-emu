@@ -10,6 +10,7 @@
 //! newest record of every retail input after the spawn carries all three (41,669 records of the
 //! newchar capture; the 828 without were sent before the spawn).
 
+use nw_content::player_attacks::Stance;
 use nw_messages::client_input::INPUT_FRAME_S;
 use nw_messages::{InputRecord, LookDir};
 use nw_sim_core::{CharacterInput, Intent, Position, TrackInput};
@@ -59,21 +60,55 @@ pub fn record_views(records: &[InputRecord]) -> Vec<RecordView> {
         .collect()
 }
 
+/// What the right-click of the weapon in hand does: the key whose input moves the body at the
+/// block or the aim pace ([`Intent::block`]). The client binds block (`block_depressed`) and
+/// aim (`aim_draw`) apart, on one key by default, so a player may move one alone (report
+/// 2026-12-15: a block rebound alone did not block).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RightClick {
+    /// A melee weapon, a staff or bare hands: the block key ([`InputRecord::block_held`]).
+    Blocks,
+    /// A weapon that aims, a bow or a gun: the aim key ([`InputRecord::aim_held`]).
+    Aims,
+}
+
+impl RightClick {
+    /// The right-click of `stance`, the stance of the weapon in hand: the aim key for a stance
+    /// that aims ([`Stance::aimed`]), else the block key.
+    pub fn of(stance: Option<&Stance>) -> Self {
+        if stance.is_some_and(|stance| stance.aimed.is_some()) {
+            Self::Aims
+        } else {
+            Self::Blocks
+        }
+    }
+
+    /// Whether `record` holds this right-click's key.
+    pub fn held(self, record: &InputRecord) -> bool {
+        match self {
+            Self::Blocks => record.block_held(),
+            Self::Aims => record.aim_held(),
+        }
+    }
+}
+
 /// The movement input of `record` with its view `seen`; `None` without view angles (no view
 /// known yet: the record moves nothing). A game pad's stick runs the
 /// body where it points ([`Intent::toward_stick`]) unless `stick_strafes`: then the stick
-/// strafes as the direction keys do, facing the camera.
+/// strafes as the direction keys do, facing the camera. The key of `right_click` holds the
+/// block or aim pace.
 pub fn track_input(
     record: &InputRecord,
     seen: RecordView,
     stick_strafes: bool,
+    right_click: RightClick,
 ) -> Option<TrackInput> {
     let look = seen.view?;
     let keys = record.move_keys();
     let intent = Intent {
         jump: keys.jump,
         walk_toggle: record.walk_toggle_pressed(),
-        block: record.blocking(),
+        block: right_click.held(record),
         dodge: record.dodging(),
         walk: record.walk_held(),
         ..Intent::of_keys(keys.forward, keys.back, keys.left, keys.right)
@@ -168,7 +203,7 @@ mod tests {
                 z: 3.0,
             }),
         };
-        let input = track_input(&record, seen, false).expect("a view");
+        let input = track_input(&record, seen, false, RightClick::Blocks).expect("a view");
         assert_eq!(
             input.character.intent,
             Intent::of_keys(true, false, false, false)
@@ -180,9 +215,15 @@ mod tests {
             camera: None,
             ..seen
         };
-        assert_eq!(track_input(&record, no_camera, false), Some(input));
+        assert_eq!(
+            track_input(&record, no_camera, false, RightClick::Blocks),
+            Some(input)
+        );
         let point_only = RecordView { view: None, ..seen };
-        assert_eq!(track_input(&record, point_only, false), None);
+        assert_eq!(
+            track_input(&record, point_only, false, RightClick::Blocks),
+            None
+        );
     }
 
     #[test]
@@ -197,11 +238,59 @@ mod tests {
             }),
             camera: None,
         };
-        let intent = track_input(&record, seen, false)
+        let intent = track_input(&record, seen, false, RightClick::Blocks)
             .expect("a view")
             .character
             .intent;
         assert!(intent.block && intent.dodge, "{intent:?}");
+    }
+
+    /// Block and aim bound to two keys: a weapon that blocks takes the block pace from the block
+    /// key alone, a weapon that aims from the aim key alone (report 2026-12-15).
+    #[test]
+    fn the_right_click_pace_reads_the_key_of_the_weapon() {
+        use nw_messages::client_keys::{AIM_HELD_INPUT, BLOCK_HELD_INPUT};
+        let held = [ClientKey::Block];
+        let only = |let_go: u32| {
+            let mut record = keys_record(&held, &held);
+            record.slots.clear_input(let_go);
+            record
+        };
+        let seen = RecordView {
+            view: Some(LookDir {
+                yaw: 0.0,
+                pitch: 0.0,
+            }),
+            ..RecordView::default()
+        };
+        let block_pace = |record: &InputRecord, right_click| {
+            track_input(record, seen, false, right_click)
+                .expect("a view")
+                .character
+                .intent
+                .block
+        };
+        let (block_key, aim_key) = (only(AIM_HELD_INPUT), only(BLOCK_HELD_INPUT));
+        assert!(block_pace(&block_key, RightClick::Blocks));
+        assert!(!block_pace(&aim_key, RightClick::Blocks));
+        assert!(block_pace(&aim_key, RightClick::Aims));
+        assert!(!block_pace(&block_key, RightClick::Aims));
+    }
+
+    #[test]
+    fn a_stance_that_aims_right_clicks_with_the_aim_key() {
+        let mut stance = crate::combat::test_support::test_player_attacks()
+            .stance(nw_content::player_attacks::stance_key(
+                crate::combat::test_support::TEST_SWORD_STANCE,
+            ))
+            .cloned()
+            .expect("sword stance");
+        assert_eq!(RightClick::of(None), RightClick::Blocks, "bare hands");
+        assert_eq!(RightClick::of(Some(&stance)), RightClick::Blocks, "a sword");
+        stance.aimed = stance
+            .attack(nw_content::player_attacks::AttackKind::Light)
+            .cloned();
+        assert_eq!(RightClick::of(Some(&stance)), RightClick::Aims, "a bow");
     }
 
     #[test]
@@ -217,7 +306,7 @@ mod tests {
             camera: None,
         };
         let acts = |keys: &[ClientKey], before: &[ClientKey]| {
-            track_input(&keys_record(keys, before), seen, false)
+            track_input(&keys_record(keys, before), seen, false, RightClick::Blocks)
                 .expect("a view")
                 .action_started
         };
@@ -246,7 +335,7 @@ mod tests {
             let record = keys_record(&[key], &[]);
             assert!(record.ability_key().is_some(), "{key:?}");
             assert!(
-                track_input(&record, seen, false)
+                track_input(&record, seen, false, RightClick::Blocks)
                     .expect("a view")
                     .action_started,
                 "{key:?}"
@@ -268,7 +357,7 @@ mod tests {
             }),
             camera: None,
         };
-        let intent = track_input(&record, seen, false)
+        let intent = track_input(&record, seen, false, RightClick::Blocks)
             .expect("a view")
             .character
             .intent;
@@ -291,7 +380,7 @@ mod tests {
             }),
             camera: None,
         };
-        let intent = track_input(&record, seen, false)
+        let intent = track_input(&record, seen, false, RightClick::Blocks)
             .expect("a view")
             .character
             .intent;
@@ -314,7 +403,9 @@ mod tests {
             }),
             camera: None,
         };
-        let character = track_input(&record, seen, false).expect("a view").character;
+        let character = track_input(&record, seen, false, RightClick::Blocks)
+            .expect("a view")
+            .character;
         assert_eq!((character.intent.forward, character.intent.right), (1, 0));
         assert!(
             (character.yaw.abs() - std::f32::consts::PI).abs() < CLOSE,
@@ -336,7 +427,9 @@ mod tests {
             }),
             camera: None,
         };
-        let character = track_input(&record, seen, true).expect("a view").character;
+        let character = track_input(&record, seen, true, RightClick::Blocks)
+            .expect("a view")
+            .character;
         assert_eq!((character.intent.forward, character.intent.right), (0, 1));
         assert!(
             (character.yaw - CAMERA_YAW).abs() < CLOSE,

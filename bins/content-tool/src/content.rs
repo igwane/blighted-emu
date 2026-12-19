@@ -710,14 +710,21 @@ fn read_full(file: &mut std::fs::File, buffer: &mut [u8]) -> std::io::Result<usi
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::MetadataExt;
-
     use nw_content::layout::{
         AI_DATA, COLLISION, CREATURE_ANIMATIONS, FTUE_ENTITIES, MOB_PREFABS, OPEN_WORLD_LEVEL,
         TUTORIAL_LEVEL, write_atomic,
     };
 
     use super::*;
+
+    /// The hard-link identity of `path`: the inode. Hard links can only be detected on
+    /// Unix — there is no stable way to read an NTFS file index — so this is Unix-only
+    /// and the hard-link tests are gated to match.
+    #[cfg(unix)]
+    fn file_identity(path: &Path) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).unwrap().ino()
+    }
 
     const BUILD: &str = "12345";
     /// A level of the test folders.
@@ -979,6 +986,7 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn migrate_moves_the_flat_folder_and_links_equal_merged_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -992,13 +1000,7 @@ mod tests {
             migrate(&layout, &plan).unwrap(),
             "the empty retail folder is removed"
         );
-        let same = |left: &Path, right: &Path| {
-            let (left, right) = (
-                std::fs::metadata(left).unwrap(),
-                std::fs::metadata(right).unwrap(),
-            );
-            left.ino() == right.ino()
-        };
+        let same = |left: &Path, right: &Path| file_identity(left) == file_identity(right);
         assert!(same(&layout.file(BUNDLE), &layout.file(RETAIL_BUNDLE)));
         assert!(same(
             &layout.level_file(WORLD, LEVEL),
@@ -1116,6 +1118,7 @@ mod tests {
         assert!(plan_migration(&layout).unwrap().unrecorded.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_rerun_links_a_merged_file_to_a_retail_file_already_in_place() {
         let dir = tempfile::tempdir().unwrap();
@@ -1133,7 +1136,7 @@ mod tests {
             MoveKind::LinkToRetail(layout.level_file(RETAIL_WORLD, LEVEL))
         );
         migrate(&layout, &plan).unwrap();
-        let inode = |path: PathBuf| std::fs::metadata(path).unwrap().ino();
+        let inode = |path: PathBuf| file_identity(&path);
         assert_eq!(
             inode(layout.level_file(WORLD, LEVEL)),
             inode(layout.level_file(RETAIL_WORLD, LEVEL))

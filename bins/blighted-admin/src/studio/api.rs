@@ -800,6 +800,9 @@ mod tests {
 
     #[tokio::test]
     async fn an_edit_while_apply_runs_is_refused() {
+        if !cfg!(unix) {
+            return; // FIFOs are Unix-only; Windows mkfifo is a stub that makes a plain file
+        }
         let fixture = fixture(true, SHORT_TIMEOUT_S);
         read_control(&fixture.path("control"), |_| {});
         lock(&fixture.live).heartbeat(beat(1), unix_ms());
@@ -875,6 +878,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_second_apply_while_running_is_refused() {
+        if !cfg!(unix) {
+            return; // FIFOs are Unix-only
+        }
         let fixture = fixture(true, SHORT_TIMEOUT_S);
         read_control(&fixture.path("control"), |_| {});
         lock(&fixture.live).heartbeat(beat(1), unix_ms());
@@ -889,6 +895,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_check_while_apply_runs_is_refused() {
+        if !cfg!(unix) {
+            return; // FIFOs are Unix-only
+        }
         let fixture = fixture(true, SHORT_TIMEOUT_S);
         read_control(&fixture.path("control"), |_| {});
         lock(&fixture.live).heartbeat(beat(1), unix_ms());
@@ -902,6 +911,9 @@ mod tests {
 
     #[tokio::test]
     async fn apply_fails_when_sims_do_not_return() {
+        if !cfg!(unix) {
+            return; // FIFOs are Unix-only
+        }
         let fixture = fixture(true, SHORT_TIMEOUT_S);
         read_control(&fixture.path("control"), |_| {});
         lock(&fixture.live).heartbeat(beat(1), unix_ms());
@@ -913,6 +925,9 @@ mod tests {
 
     #[tokio::test]
     async fn apply_finishes_when_every_sim_restarts() {
+        if !cfg!(unix) {
+            return; // FIFOs are Unix-only
+        }
         let fixture = fixture(true, LONG_TIMEOUT_S);
         let live = fixture.live.clone();
         read_control(&fixture.path("control"), move |line| {
@@ -929,6 +944,9 @@ mod tests {
 
     #[tokio::test]
     async fn apply_waits_for_sims_that_sent_no_heartbeat_before() {
+        if !cfg!(unix) {
+            return; // FIFOs are Unix-only
+        }
         let fixture = fixture(true, LONG_TIMEOUT_S);
         let live = fixture.live.clone();
         read_control(&fixture.path("control"), move |line| {
@@ -971,6 +989,9 @@ mod tests {
 
     #[tokio::test]
     async fn apply_fails_and_restarts_nothing_when_the_world_does_not_read() {
+        if !cfg!(unix) {
+            return; // FIFOs are Unix-only
+        }
         let restarts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = Arc::clone(&restarts);
         let slot = crate::world::WorldSlot::new(test_layer(CAP));

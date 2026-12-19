@@ -340,20 +340,6 @@ struct Decoded {
 }
 
 impl TreeDecoder {
-    /// A decoder that already has `names` (their ids stay the same).
-    pub fn with_names(names: Vec<String>) -> Self {
-        let name_index = names
-            .iter()
-            .enumerate()
-            .filter_map(|(index, name)| Some((name.clone(), NameId::try_from(index).ok()?)))
-            .collect();
-        Self {
-            names,
-            name_index,
-            ..Self::default()
-        }
-    }
-
     /// The string `id`.
     pub fn name(&self, id: NameId) -> &str {
         self.names.get(id as usize).map_or("", String::as_str)

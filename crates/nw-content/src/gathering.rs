@@ -92,6 +92,9 @@ pub struct Gatherables {
     /// The CRC-32 of the lowercase id of each gatherable whose stopped gathers keep their work
     /// done ([`Gatherables::keeps_progress`]).
     kept_progress: HashSet<u32>,
+    /// The CRC-32 of the lowercase id of each gatherable whose tool gathers end at a swing's
+    /// impact ([`Gatherables::ends_at_impact`]).
+    impact_ends: HashSet<u32>,
     /// The gatherers each group gatherable needs, by the CRC-32 of its lowercase id
     /// ([`Gatherables::gatherers_needed`]).
     gatherers_needed: HashMap<u32, u32>,
@@ -146,8 +149,9 @@ fn ms_of(seconds: f64) -> u64 {
 
 impl Gatherables {
     /// The gatherables of `tables`, with the progress kept by each gatherable whose
-    /// `ResetGatherTimeOnEndInteraction` is not true ([`Gatherables::keeps_progress`]) and the
-    /// gatherers of each `NumRequiredToGather` above one ([`Gatherables::gatherers_needed`]).
+    /// `ResetGatherTimeOnEndInteraction` is not true ([`Gatherables::keeps_progress`]), the
+    /// impact ends of each whose `WaitForImpact` is true ([`Gatherables::ends_at_impact`]) and
+    /// the gatherers of each `NumRequiredToGather` above one ([`Gatherables::gatherers_needed`]).
     pub fn from_tables(tables: &Tables) -> Self {
         let rows = || tables.gatherable_data.iter().flat_map(|table| &table.rows);
         Self::build(rows().map(|row| {
@@ -176,14 +180,19 @@ impl Gatherables {
                 .filter(|row| row.reset_gather_time_on_end_interaction != Some(true))
                 .map(|row| row.gatherable_id.as_str()),
         )
+        .with_impact_ends(
+            rows()
+                .filter(|row| row.wait_for_impact == Some(true))
+                .map(|row| row.gatherable_id.as_str()),
+        )
         .with_gatherers_needed(rows().filter_map(|row| {
             let needed = u32::try_from(row.num_required_to_gather?).ok()?;
             (needed > ONE_GATHERER).then_some((row.gatherable_id.as_str(), needed))
         }))
     }
 
-    /// The gatherables of `gatherables`; none keeps the progress of a stopped gather, and each
-    /// needs one gatherer.
+    /// The gatherables of `gatherables`; none keeps the progress of a stopped gather, none ends
+    /// at an impact, and each needs one gatherer.
     pub fn build(gatherables: impl IntoIterator<Item = Gatherable>) -> Self {
         Self {
             by_crc: gatherables
@@ -191,6 +200,7 @@ impl Gatherables {
                 .map(|gatherable| (lowercase_crc32(&gatherable.id), gatherable))
                 .collect(),
             kept_progress: HashSet::new(),
+            impact_ends: HashSet::new(),
             gatherers_needed: HashMap::new(),
         }
     }
@@ -247,6 +257,30 @@ impl Gatherables {
     /// `true` or `1` (`FUN_145bf7cf0`), so an empty cell keeps the progress as 0 does.
     pub fn keeps_progress(&self, crc: u32) -> bool {
         self.kept_progress.contains(&crc)
+    }
+
+    /// The same gatherables, with the tool gathers of the gatherables of ids `ids` (any case)
+    /// ending at a swing's impact.
+    #[must_use]
+    pub fn with_impact_ends<'a>(mut self, ids: impl IntoIterator<Item = &'a str>) -> Self {
+        self.impact_ends
+            .extend(ids.into_iter().map(lowercase_crc32));
+        self
+    }
+
+    /// Whether a tool gather of the gatherable whose lowercase id has the CRC-32 `crc` ends at
+    /// the first impact of its swing after its work (`WaitForImpact` true), not when its work
+    /// is done.
+    ///
+    /// Observed (`gathering_S-M-L_orichalcum_nodes`, a 2H pick, efficiency 12.904): the work of
+    /// 85 and 110 took 6.587 and 8.525 s, and the gathers ended 7.648 and 9.369 s after their
+    /// accepts; the pick's `Gather` fragment repeats every 1,700 ms with its
+    /// `GatherMomentOfImpact` from 867 ms, so its impacts come at 0.867 + 1.7 n s (7.667 and
+    /// 9.367 s). `gather_node_20260912_233618`, a 2H axe (1,500 ms, impact from 500 ms), the
+    /// work of 0.39, 1.18, 1.69, 1.97 and 2.76 s ended at 0.495, 1.980, 1.967, 3.494 and
+    /// 3.496 s.
+    pub fn ends_at_impact(&self, crc: u32) -> bool {
+        self.impact_ends.contains(&crc)
     }
 
     /// The gatherable whose lowercase id has the CRC-32 `crc`.
@@ -981,6 +1015,36 @@ mod tests {
             ["SingleStone"]
         );
         assert_eq!(ms_of(0.25), 250);
+    }
+
+    /// `WaitForImpact` of build 25810808: 1 for the orichalcum vein, 0 for a bush, an empty cell
+    /// for a quest object.
+    #[test]
+    fn a_gatherable_ends_at_an_impact_when_its_wait_cell_is_true() {
+        let row = |id: &str, wait: Option<bool>| {
+            let mut row = gatherable_row(id, None);
+            row.wait_for_impact = wait;
+            row
+        };
+        let mut tables = Tables::default();
+        tables.gatherable_data.push(crate::table::Table {
+            source_path: "javelindata_gatherables.datasheet".to_owned(),
+            unique_id: "Gatherables".to_owned(),
+            rows: vec![
+                row("OreVeinOrichalcumSmall", Some(true)),
+                row("BushLarge", Some(false)),
+                row("1624_0401_DiskAtumStart", None),
+            ],
+        });
+        let gatherables = Gatherables::from_tables(&tables);
+        assert!(gatherables.ends_at_impact(lowercase_crc32("oreveinorichalcumsmall")));
+        assert!(!gatherables.ends_at_impact(lowercase_crc32("bushlarge")));
+        assert!(!gatherables.ends_at_impact(lowercase_crc32("1624_0401_diskatumstart")));
+        assert!(
+            !Gatherables::build([gatherable_of("OreVeinOrichalcumSmall", Some("Mining"))])
+                .ends_at_impact(lowercase_crc32("oreveinorichalcumsmall")),
+            "a built set ends nothing at an impact unless told"
+        );
     }
 
     /// A gatherable row with only the required columns and its

@@ -56,6 +56,8 @@ use nw_sim_core::{
     weapon_damage_scale,
 };
 
+use crate::camera::RightClick;
+
 use super::abilities::fresh_aim;
 use super::anti_cheat::Suspect;
 use super::encounter::Tutorial;
@@ -66,7 +68,6 @@ use super::hit_shape::{
     MOB_SWING_HALF_ARC_RAD, MetVolume, PLAYER_CAPSULE, PlacedVolume, SweptShape, Wedge,
     bodies_overlap, body_frame, homing_score, nearest_volume, placed_volumes, turn,
 };
-use super::members::own_state_lead;
 use super::mob_timeline::{HitSide, limiter_chain_count, yaw_toward};
 use super::passives::{EventCause, HitAim, HitMods};
 use super::projectile::{Shot, ShotHit};
@@ -238,9 +239,7 @@ pub(super) struct Vitals {
     /// ([`SimWorld::start_ability_strike`]), while it was not cut and did not fire: the player's
     /// next spread shot is the blast's, the shot of the clip its strike picked.
     shrapnel_blast: Option<ShrapnelBlast>,
-    /// The player holds the block key (the newest input record, [`ClientInputMsg::blocking`]).
-    ///
-    /// [`ClientInputMsg::blocking`]: nw_messages::ClientInputMsg::blocking
+    /// The player holds the block key in the newest input record ([`InputRecord::block_held`]).
     pub(super) block_key: bool,
     /// A blocked hit took the last stamina: the block stays down until the key is let go.
     guard_broken: bool,
@@ -318,7 +317,8 @@ impl Vitals {
     pub(super) const fn drop_attack_keys(&mut self) {
         self.keys = AttackKeys {
             down: self.keys.down,
-            blocking: self.keys.blocking,
+            block_down: self.keys.block_down,
+            aim_down: self.keys.aim_down,
             ..AttackKeys::NONE
         };
         self.dodge_waiting = None;
@@ -458,8 +458,10 @@ pub struct AttackKeys {
     queued: Option<QueuedStep>,
     /// The attack key is down: pressed or held since its last release.
     down: bool,
-    /// The last record held block.
-    blocking: bool,
+    /// The last record held the block key ([`InputRecord::block_held`]).
+    block_down: bool,
+    /// The last record held the aim key ([`InputRecord::aim_held`]).
+    aim_down: bool,
     /// The key went down while the last attack played, before that attack's combo links, and is
     /// still down: it presses again when the link's instant clip comes ([`AttackKeys::record`]).
     early: bool,
@@ -475,7 +477,8 @@ impl AttackKeys {
         combo: None,
         queued: None,
         down: false,
-        blocking: false,
+        block_down: false,
+        aim_down: false,
         early: false,
         named_charge: false,
     };
@@ -519,7 +522,7 @@ impl AttackKeys {
         // same key, and a magic weapon attacks on the upper body (Inferred from the client's
         // `UseUpperBodyAttacks`: the stances whose basic attack is no melee swing).
         let holds = stance.is_some_and(|stance| {
-            SimWorld::swings(stance) && !(stance.aimed.is_some() && record.blocking())
+            SimWorld::swings(stance) && !(stance.aimed.is_some() && record.aim_held())
         });
         self.charge_play = match (self.charge, self.queued) {
             (Some(charge), _)
@@ -545,8 +548,19 @@ impl AttackKeys {
     /// Notes the key's state after `record` ([`nw_messages::AttackKeyBits::down_after`]).
     fn note_down(&mut self, record: &InputRecord) {
         self.down = record.attack_key().down_after(self.down);
-        self.blocking = record.blocking();
+        self.block_down = record.block_held();
+        self.aim_down = record.aim_held();
         self.early &= self.down;
+    }
+
+    /// Whether `record` presses the key of `right_click`: it holds the key, and the record before
+    /// it did not.
+    fn right_click_pressed_in(&self, record: &InputRecord, right_click: RightClick) -> bool {
+        let was_down = match right_click {
+            RightClick::Blocks => self.block_down,
+            RightClick::Aims => self.aim_down,
+        };
+        right_click.held(record) && !was_down
     }
 
     /// The buffered step that starts in `record` at `record_ms`: at its start when the key is
@@ -647,7 +661,7 @@ impl AttackKeys {
             self.queued = None;
             return None;
         };
-        if stance.aimed.is_some() && record.blocking() {
+        if stance.aimed.is_some() && record.aim_held() {
             return self.aimed_record(pressed, record, (record_ms, share), continues_combo);
         }
         if self.queued.is_some() {
@@ -892,6 +906,8 @@ pub enum KeyFire {
     /// A bow or a gun ([`StanceSequences::shoots`]), or a magic weapon ([`KeyFire::casts_only`]),
     /// fires the shots its script runner fires ([`super::abilities::AbilityRun::take_shots`]):
     /// the key starts no attack of its own. A staff's cast is its spell's, which the runner casts.
+    /// A magic weapon also lands the melee swings its runner plays
+    /// ([`super::abilities::AbilityRun::take_swings`]): the void blade's light and heavy attacks.
     SeenShots,
 }
 
@@ -960,10 +976,10 @@ struct RunnerAttack {
 impl RunnerAttack {
     /// The basic attack of `stance` whose fragment the full-body layer started in `start`;
     /// `None` for a fragment of no basic attack.
-    fn of(start: &super::slayer::BodyStart, stance: &Stance) -> Option<Self> {
+    fn of(start: &super::slayer::BodyStart, stance: &Stance, lead: u16) -> Option<Self> {
         let (step, kind) = stance.attack_of_fragment(&start.play.fragment)?;
         Some(Self {
-            record: start.counter.wrapping_sub(own_state_lead()),
+            record: start.counter.wrapping_sub(lead),
             frame_s: start.frame_s,
             step,
             kind,
@@ -3199,16 +3215,17 @@ impl SimWorld {
         let Some(number) = self.world.get::<Player>(entity).map(|player| player.number) else {
             return Vec::new();
         };
-        // The shots the runner fired since the last message ([`super::abilities::FiredShot`])
-        // and the fragments its full-body layer started ([`RunnerAttack`]), taken every message:
-        // a start whose record this message does not read (an attack key held by the fishing
-        // pole or a song) makes no attack later.
-        let (fired, body_starts) = self
+        // The shots and swings the runner fired since the last message
+        // ([`super::abilities::FiredShot`]) and the fragments its full-body layer started
+        // ([`RunnerAttack`]), taken every message: a start whose record this message does not
+        // read (an attack key held by the fishing pole or a song) makes no attack later.
+        let (fired, swung, body_starts) = self
             .world
             .get_mut::<Player>(entity)
             .map(|mut player| {
                 (
                     player.abilities.take_shots(),
+                    player.abilities.take_swings(),
                     player.slayer.take_body_starts(),
                 )
             })
@@ -3245,6 +3262,7 @@ impl SimWorld {
         let held = self.held_weapon(entity).map(|(weapon, _)| weapon);
         let spread = fire == KeyFire::SpreadShot;
         let shoots_as_seen = fire == KeyFire::SeenShots;
+        let right_click = RightClick::of(self.hand_stance(entity));
         let ability_owns_attack = self
             .world
             .get::<Player>(entity)
@@ -3256,12 +3274,13 @@ impl SimWorld {
         let runner_starts = fire == KeyFire::Attacks && stance.is_some_and(Self::swings);
         // The basic attacks the action lists started: the records of this message ran them
         // ([`SimWorld::move_from_input`]).
+        let lead = self.settings.own_state_lead;
         let runner_attacks: Vec<RunnerAttack> = stance
             .filter(|_| runner_starts)
             .map(|stance| {
                 body_starts
                     .iter()
-                    .filter_map(|start| RunnerAttack::of(start, stance))
+                    .filter_map(|start| RunnerAttack::of(start, stance, lead))
                     .collect()
             })
             .unwrap_or_default();
@@ -3275,12 +3294,16 @@ impl SimWorld {
         let mut attacks: Vec<KeyAttack> = Vec::new();
         // A new press of the attack key, which draws a sheathed weapon (`Gear::draw_to_attack`).
         let mut attack_pressed = false;
-        // A new press of the block key (the right-click: a block or an aim), which draws a
-        // sheathed weapon as the attack key does. Observed in 400 retail ledgers: of 1,052 block
-        // presses with every main-hand option sheathed, 487 started the weapon's block or aim
-        // within 0.8 s (median 36 ms), and the aims drew the weapon (median 34 ms). Ours started
-        // nothing, and the other players saw no block (live 2026-11-18).
-        let mut block_pressed = false;
+        // A new press of the right-click of the weapon to draw (the block key, or the aim key of
+        // a weapon that aims: [`RightClick::of`]), which draws a sheathed weapon as the attack key
+        // does. Observed in 400 retail ledgers: of 1,052 block presses with every main-hand
+        // option sheathed, 487 started the weapon's block or aim within 0.8 s (median 36 ms), and
+        // the aims drew the weapon (median 34 ms). Ours started nothing, and the other players
+        // saw no block (live 2026-11-18). The other key draws nothing: live 2026-12-16, with
+        // block bound apart from aim, the aim key drew a sheathed sword and shield with no
+        // block action, so the hand held no weapon stance and the next block played the wrong
+        // animation.
+        let mut right_click_pressed = false;
         let newest_counter = records.first().map(|record| record.u16_after_mask);
         let record_ms_of = |counter: u16| record_ms(now_ms, newest_counter, counter);
         // A record without a frame time has the newer record's ([`crate::camera::record_views`]).
@@ -3296,7 +3319,7 @@ impl SimWorld {
             vitals.input_counter = Some(counter);
             let pressed = vitals.keys.pressed_in(record);
             attack_pressed |= pressed;
-            block_pressed |= record.blocking() && !vitals.keys.blocking;
+            right_click_pressed |= vitals.keys.right_click_pressed_in(record, right_click);
             let record_ms = record_ms_of(counter);
             let share = record_share(view.frame_s());
             if ability_owns_attack {
@@ -3318,7 +3341,7 @@ impl SimWorld {
             // A stance that aims, aimed in the record, shoots its aimed shot by the keys
             // ([`AttackKeys::aimed_record`]): no fragment of the lists names an aimed shot
             // ([`Stance::attack_of_fragment`]).
-            let aimed = stance.is_some_and(|stance| stance.aimed.is_some()) && record.blocking();
+            let aimed = stance.is_some_and(|stance| stance.aimed.is_some()) && record.aim_held();
             let attack = if runner_starts && !aimed {
                 // The stance's attack starts in the record its action lists started it in, and
                 // counts that record's whole frame ([`RunnerAttack`], [`hit_start_ms`]).
@@ -3384,11 +3407,24 @@ impl SimWorld {
         // The shots the runner fired start at their fragment's start: the time of the record
         // whose fragment fired them less the fragment's own time then ([`hit_start_ms`]). Each
         // plays the stance's shot of the fragment that fired it ([`Stance::fired_shot`]), else
-        // that fragment's own hit ([`super::abilities::FiredShot::attack`]).
-        let fired = if shoots_as_seen { fired } else { Vec::new() };
+        // that fragment's own hit ([`super::abilities::FiredShot::attack`]). A magic weapon's
+        // stance has no melee row, so the melee swings its runner plays land here too (a Discord
+        // report: only the void blade's first light attack hit). A bow's or a gun's melee swing
+        // (`Bow_Gunbutt`, `Firearm_Gunbutt`) is left out: retail plays neither. The bow's action
+        // never activates (`Not True`), the gun's only with no ammo while weapons need ammo
+        // (`javelin.enable-ammoless-weapons` is on, [`super::abilities::CLIENT_SETTINGS_ON`]),
+        // and no player of 1,252 retail ledgers started either sequence (2502, 3522, 4984) in
+        // any slayer slot (sweep 2026-12-17).
+        let fired = match fire {
+            KeyFire::SeenShots if stance.is_some_and(KeyFire::casts_only) => {
+                fired.into_iter().chain(swung).collect()
+            }
+            KeyFire::SeenShots => fired,
+            KeyFire::Attacks | KeyFire::SpreadShot => Vec::new(),
+        };
         for shot in &fired {
             let started_ms = hit_start_ms(
-                record_ms_of(shot.record.wrapping_sub(own_state_lead())),
+                record_ms_of(shot.record.wrapping_sub(self.settings.own_state_lead)),
                 shot.fragment_elapsed_ms,
             );
             attacks.push(KeyAttack {
@@ -3418,7 +3454,7 @@ impl SimWorld {
         {
             if attack_pressed && gear.draw_to_attack(time_ns) {
                 tracing::debug!(player = number, "weapon drawn to attack");
-            } else if block_pressed && gear.draw_to_attack(time_ns) {
+            } else if right_click_pressed && gear.draw_to_attack(time_ns) {
                 tracing::debug!(player = number, "weapon drawn to block or aim");
             }
         }
@@ -3438,9 +3474,9 @@ impl SimWorld {
             // ([`KeyFire::SpreadShot`]); the hand keeps the weapon.
             return Vec::new();
         }
-        // With the right-click held, a stance that aims plays its aimed shot
+        // With the aim key held, a stance that aims plays its aimed shot
         // ([`Stance::played`]); a seen shot ([`KeyFire::SeenShots`]) is the one its runner fired.
-        let aiming = records.first().is_some_and(InputRecord::blocking);
+        let aiming = records.first().is_some_and(InputRecord::aim_held);
         let Some(attack) = fired_attack.or_else(|| {
             stance
                 .and_then(|stance| stance.played(step, kind, aiming))
@@ -3832,7 +3868,7 @@ impl SimWorld {
 
     /// The stance of the weapon in the hand of player `entity`, else of its bare hands
     /// ([`SimWorld::bare_stance`]).
-    fn hand_stance(&self, entity: Entity) -> Option<&Stance> {
+    pub(super) fn hand_stance(&self, entity: Entity) -> Option<&Stance> {
         let data = &self.combat.data;
         self.held_weapon(entity).map_or_else(
             || self.bare_stance(data, entity),
@@ -3903,7 +3939,7 @@ impl SimWorld {
         // 1,046 of 1,118 downs started its aim within 1 s, 70 nothing and 2 a block (a swap to a
         // staff); no block started with it drawn.
         let aims = stance.as_ref().is_some_and(|stance| stance.aimed.is_some());
-        let block_key = newest.blocking() && control.may_fight() && !aims && may_block;
+        let block_key = newest.block_held() && control.may_fight() && !aims && may_block;
         let block_released = vitals.block_key && !block_key;
         if block_key != vitals.block_key {
             tracing::debug!(player = number, block_key, "block key");
@@ -6347,13 +6383,13 @@ mod tests {
         }
     }
 
-    /// The record of `key` in the message of counter `counter`, with the right-click (the
-    /// block key) held.
+    /// The record of `key` in the message of counter `counter`, with the right-click held (the
+    /// default key of block and aim: both inputs on).
     fn aimed_key(counter: u16, key: Key) -> InputRecord {
         aimed_message(counter, &[key]).remove(0)
     }
 
-    /// The records of [`message`] with the right-click (the block key) held in each.
+    /// The records of [`message`] with the right-click held in each (block and aim on).
     fn aimed_message(first_counter: u16, keys: &[Key]) -> Vec<InputRecord> {
         held_message(
             InputDevice::Keys,
@@ -6433,6 +6469,50 @@ mod tests {
             second.started_ms,
             released_ms + AIMED_SHOT_GAP_MS,
             "when the last shot's time ends"
+        );
+    }
+
+    /// A stance that aims draws by the aim key's `aim_draw`
+    /// ([`nw_messages::client_keys::AIM_HELD_INPUT`]), not by the block key's
+    /// `block_depressed`: with the two bound to two keys, the aim key alone shoots the aimed shot
+    /// and the block key alone does not.
+    #[test]
+    fn an_aimed_shot_draws_by_the_aim_key_alone() {
+        use nw_messages::client_keys::{AIM_HELD_INPUT, BLOCK_HELD_INPUT};
+        const HOLD_RECORDS: u16 = 30;
+        let mut stance = sword();
+        stance.aimed = sword().attack(AttackKind::Light).cloned();
+        let ms = |counter: u16| NOW + u64::from(counter.saturating_mul(INPUT_RECORD_MS));
+        let released_ms = ms(HOLD_RECORDS);
+        let shot_with = |let_go: u32| {
+            let key = |counter, phase| without_input(aimed_key(counter, phase), let_go);
+            let mut keys = AttackKeys::NONE;
+            keys.note_down(&key(0, Key::Hold));
+            let mut shot = keys.record(Some(&stance), &key(1, Key::Press), at_30_hz(ms(1)), true);
+            for counter in 2..=HOLD_RECORDS {
+                let phase = if counter == HOLD_RECORDS {
+                    Key::Release
+                } else {
+                    Key::Hold
+                };
+                shot = shot.or(keys.record(
+                    Some(&stance),
+                    &key(counter, phase),
+                    at_30_hz(ms(counter)),
+                    true,
+                ));
+            }
+            shot.map(|shot| (shot.kind, shot.started_ms))
+        };
+        assert_eq!(
+            shot_with(BLOCK_HELD_INPUT),
+            Some((AttackKind::Light, released_ms)),
+            "the aim key alone shoots the aimed shot"
+        );
+        assert_ne!(
+            shot_with(AIM_HELD_INPUT),
+            Some((AttackKind::Light, released_ms)),
+            "the block key alone draws no aim"
         );
     }
 
@@ -6991,11 +7071,9 @@ mod tests {
             let records = held_message(device, (ClientKey::Attack, &[]), counter, &[*key]);
             let _ = world.move_from_input(&connection(1), &records, play_record_ms(counter));
             let runner = world.world.get::<Player>(entity).and_then(|player| {
-                player
-                    .slayer
-                    .body_starts()
-                    .iter()
-                    .find_map(|start| RunnerAttack::of(start, &stance))
+                player.slayer.body_starts().iter().find_map(|start| {
+                    RunnerAttack::of(start, &stance, crate::world::tests::TEST_OWN_STATE_LEAD)
+                })
             });
             let _ = world.attack_input(&connection(1), &records, play_record_ms(counter));
             let swing = world
@@ -8118,7 +8196,10 @@ mod tests {
             vec![Ok(AttackOutcome::Missed)]
         );
         let mut player = world.world.get_mut::<Player>(entity).expect("player");
-        let released_in = crate::world::members::own_state_counter(release_counter);
+        let released_in = crate::world::members::own_state_counter(
+            crate::world::tests::TEST_OWN_STATE_LEAD,
+            release_counter,
+        );
         player.slayer.advance(released_in, NOW);
         let due = player.slayer.take_due().state.expect("the action goes out");
         assert_eq!(due.sequence, LIGHT_SEQUENCE);
@@ -10479,6 +10560,33 @@ mod tests {
         );
     }
 
+    /// `record` with input `number` let go: a player who bound block and aim to two keys holds
+    /// one of the two inputs alone ([`nw_messages::client_keys::BLOCK_HELD_INPUT`],
+    /// [`nw_messages::client_keys::AIM_HELD_INPUT`]).
+    fn without_input(mut record: InputRecord, number: u32) -> InputRecord {
+        record.slots.clear_input(number);
+        record
+    }
+
+    /// Report 2026-12-15: a player who rebound block and not aim could not block, as the server
+    /// read the aim key's `aim_draw` as the block. The block key's own `block_depressed` blocks;
+    /// the aim key alone raises no block on a melee weapon.
+    #[test]
+    fn a_block_key_bound_apart_from_aim_blocks_and_the_aim_key_alone_does_not() {
+        use nw_messages::client_keys::{AIM_HELD_INPUT, BLOCK_HELD_INPUT};
+        let mut blocked = fight();
+        let block_key = without_input(block_held(), AIM_HELD_INPUT);
+        blocked.attack_input(&connection(1), &[block_key], NOW);
+        let (_, output) = until_swing(&mut blocked, NOW);
+        assert!(output.mob_hits.is_empty(), "the block key blocked");
+        assert_eq!(health_of(&mut blocked, 1).current(), TEST_PLAYER_HEALTH);
+        let mut open = fight();
+        let aim_key = without_input(block_held(), BLOCK_HELD_INPUT);
+        open.attack_input(&connection(1), &[aim_key], NOW);
+        let (_, output) = until_swing(&mut open, NOW);
+        assert!(!output.mob_hits.is_empty(), "the aim key alone blocked");
+    }
+
     #[test]
     fn a_block_fires_the_blocked_hit_passives_of_the_blocker() {
         // `Passive_Sword_Defender_StaminaOnBlock` shape: stamina back on a blocked hit.
@@ -11740,7 +11848,12 @@ mod tests {
         // counts the shake's time by their frame times.
         let record_ms = u64::from(INPUT_RECORD_MS);
         let start = fourth_slot(&mut world, 1, NOW + record_ms);
-        let own_number = crate::world::members::own_state_counter;
+        let own_number = |counter| {
+            crate::world::members::own_state_counter(
+                crate::world::tests::TEST_OWN_STATE_LEAD,
+                counter,
+            )
+        };
         assert_eq!(
             (start.state, start.started, start.sequence),
             (Some(0x20), Some(own_number(1)), Some(SHAKE))
@@ -13443,6 +13556,35 @@ mod tests {
         assert_eq!(drawn(&world), None, "the block was held: no new press");
     }
 
+    /// Live 2026-12-16: with block bound apart from aim, the aim key drew a sheathed sword and
+    /// shield with no block action, and the next block played the wrong animation. A sword draws
+    /// by the block key alone; the aim key alone draws nothing.
+    #[test]
+    fn a_sword_draws_by_the_block_key_and_not_by_the_aim_key() {
+        use nw_messages::client_keys::{AIM_HELD_INPUT, BLOCK_HELD_INPUT};
+        let drawn_by = |let_go: u32, device: InputDevice| {
+            let mut world = caster_at(
+                MOB_X + SWORD_REACH_M,
+                crate::combat::test_support::TEST_SWORD_STANCE,
+            );
+            let key = without_input(block_key(1, device, Key::Press), let_go);
+            world.attack_input(&connection(1), &[key], NOW);
+            drawn(&world)
+        };
+        for device in [InputDevice::Keys, InputDevice::Pad] {
+            assert_eq!(
+                drawn_by(AIM_HELD_INPUT, device),
+                Some(slot::MAIN_HAND_OPTION_1),
+                "{device:?}: the block key drew"
+            );
+            assert_eq!(
+                drawn_by(BLOCK_HELD_INPUT, device),
+                None,
+                "{device:?}: the aim key alone drew"
+            );
+        }
+    }
+
     #[test]
     fn a_weapon_key_in_a_hit_reaction_draws_its_weapon() {
         // Live 2026-11-26 00:22: a player pressed a weapon key in a hit reaction; the client
@@ -13551,7 +13693,8 @@ mod tests {
         );
         let at = NOW + u64::from(KEY) * u64::from(INPUT_RECORD_MS);
         let mut player = world.world.get_mut::<Player>(entity).expect("player");
-        let number = crate::world::members::own_state_counter(KEY);
+        let number =
+            crate::world::members::own_state_counter(crate::world::tests::TEST_OWN_STATE_LEAD, KEY);
         player.slayer.advance(number, at);
         let slots = player.slayer.take_due().slots.expect("the sheathe");
         assert_eq!(
@@ -13599,9 +13742,10 @@ mod tests {
         assert_eq!(posture(&world), nw_sim_core::Posture::Prone);
         assert_eq!(drawn(&world), None, "put away at the change");
         let mut player = world.world.get_mut::<Player>(entity).expect("player");
-        player
-            .slayer
-            .advance(crate::world::members::own_state_counter(1), at(1));
+        player.slayer.advance(
+            crate::world::members::own_state_counter(crate::world::tests::TEST_OWN_STATE_LEAD, 1),
+            at(1),
+        );
         let sheathe = player
             .slayer
             .take_due()

@@ -710,6 +710,7 @@ impl SimConfig {
             closed_queues: ClosedQueues::of(&self.closed_queues),
             start_beach: self.start_beach.beach(),
             world_id: self.world_id,
+            own_state_lead: self.own_state_lead_records(),
         })
     }
 
@@ -976,6 +977,29 @@ pub(crate) mod tests {
         );
         config.own_state_lead = Some(7);
         assert_eq!(config.own_state_lead_records(), 7);
+    }
+
+    /// The lead goes into the settings of the one world the config builds, not into the
+    /// process: a test that built a world from the config on 2026-12-14 renumbered the players
+    /// of the other tests' worlds in the middle of their runs (a mount handoff test got state
+    /// 253 after 380, the old lead of 128 apart).
+    #[test]
+    fn the_own_state_lead_goes_into_the_world_settings_of_the_config() {
+        const LEAD: u16 = 7;
+        const LEVEL_EDGE_M: f32 = 1.0;
+        const SEA_M: f32 = 0.0;
+        let mut config = committed();
+        config.own_state_lead = Some(LEAD);
+        let bounds = CellBounds {
+            min_x: 0.0,
+            min_y: 0.0,
+            max_x: LEVEL_EDGE_M,
+            max_y: LEVEL_EDGE_M,
+        };
+        let settings = config
+            .world_settings(bounds, SEA_M, &InstanceCatalog::default())
+            .expect("world settings");
+        assert_eq!(settings.own_state_lead, LEAD);
     }
 
     /// The committed config keeps every mode open (the catacombs run is complete from its queue

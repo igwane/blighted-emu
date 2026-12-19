@@ -1,0 +1,50 @@
+# Test groups and profiles of the sim tests (`scripts/sim-tests.sh` runs them).
+# Each test runs in its own process: the groups cap how many heavy ones run at once, so a run
+# stays under the memory cap of `scripts/cargo-low.sh`.
+
+[test-groups]
+# The slow group: tests on the real level and the retail data (mob AI on the real ground, quest
+# walks, the level's boards, stations and doors). About 1.5 to 2.4 GB each.
+sim-slow = { max-threads = 2 }
+# Movement tests on the real level's player ground: about 1.1 GB each.
+sim-level = { max-threads = 2 }
+# Tests on the installed runner tables and content bundle: about 0.5 to 1 GB each.
+sim-tables = { max-threads = 6 }
+
+[profile.sim]
+default-filter = "package(sim) | package(nw-sim-core)"
+fail-fast = false
+retries = 0
+slow-timeout = { period = "30s", terminate-after = 4 }
+global-timeout = "14m"
+
+[[profile.sim.overrides]]
+filter = """package(sim) & (
+    test(/^mobs::retail_tests::/)
+    | test(/^quest_walk::tests::/)
+    | test(/^offline::tests::/)
+    | test(/^world::quest_walk::syndicate_chain::/)
+    | test(/^world::(level_boards|town_stations|trade_plan|trading_post_cards|locked_doors)::retail_tests::/)
+    | test(=world::dungeon_script::tests::the_real_preiddeu_farms_defence_brings_farmer_sneed_after_its_supplies_wave)
+    | test(=world::dungeon_script::tests::the_real_yonas_retreat_ends_when_its_waves_are_killed)
+    | test(=world::item_calls::tests::in_world::a_zero_target_storage_request_opens_the_real_settlements_storage)
+    | test(=run::tests::the_open_map_leaves_the_soul_trial_boss_to_its_instance)
+    | test(=world::abilities::tests::runner_path::retail::guard::the_retail_stretches_play_no_worse_than_their_stored_counts)
+)"""
+test-group = "sim-slow"
+slow-timeout = { period = "60s", terminate-after = 10 }
+
+[[profile.sim.overrides]]
+filter = """(package(nw-sim-core) & test(/^(character|level_ground)::tests::/) & test(/railing|stairs|table_edge|fault_places/))
+    | (package(sim) & (
+        test(=world::cage::tests::the_ledges_a_player_mantled_live_while_the_server_slid_hold_a_mantle_along_the_keys)
+        | test(=world::cage::tests::the_town_wall_a_player_climbed_live_holds_a_mantle)
+        | test(=world::admin::tests::a_teleport_to_the_prydwen_landmark_lands_on_its_terrain)
+        | test(=world::abilities::tests::the_retail_rain_of_arrows_opens_where_the_look_meets_the_real_ground)
+        | test(=world::abilities::tests::runner_path::retail::the_live_rail_jump_lands_when_the_client_landed_and_never_jumps_again)
+    ))"""
+test-group = "sim-level"
+
+[[profile.sim.overrides]]
+filter = "package(sim) & (test(/^world::abilities::tests::runner_path::retail::/) | test(/^world::mount::tests::runner_flow::/))"
+test-group = "sim-tables"

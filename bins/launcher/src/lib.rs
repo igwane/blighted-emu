@@ -17,6 +17,8 @@ pub mod news;
 pub mod news_html;
 pub mod options;
 pub mod patch_client;
+/// The Lua pop-up patch of the client pak, made before each play.
+pub mod patch_lua;
 pub mod server;
 pub mod session;
 pub mod settings;

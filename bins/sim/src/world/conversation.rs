@@ -26,8 +26,9 @@ pub(super) const NPC_NAME_MARK: char = '@';
 
 impl SimWorld {
     /// Player `number` (`entity`) talks to an NPC that the request names `name` (`@` and the
-    /// NPC id: `@12_JeongIseul`) at `now_ms`: the talk is accepted at once (3743 kind 63 status
-    /// 1), and it is a talk with that NPC for the player's quests (`TaskConversationState`). The
+    /// NPC's talk name: `@12_JeongIseul`, `@9807_Aventus`) at `now_ms`: the talk is accepted at
+    /// once (3743 kind 63 status 1), and it is a talk with each NPC of that talk name for the
+    /// player's quests (`TaskConversationState`; a name no NPC row has counts as the id). The
     /// client opens the conversation from its own data and ends it with its cancel (2473);
     /// retail sends no 3746.
     pub(super) fn talk(
@@ -44,12 +45,21 @@ impl SimWorld {
         tracing::debug!(player = number, target = ?request.target, "talk");
         let answer = gather_answer(number, request, TALK_ACCEPTED, TALK_NAME);
         send_now(&mut self.combat_messages, &player.connection, &[answer]);
-        let npc = String::from_utf8_lossy(name);
-        let npc = npc.trim_start_matches(NPC_NAME_MARK).trim_end_matches('\0');
-        if !npc.is_empty() {
-            self.quest_event(number, crate::objectives::Event::Talked(npc), now_ms);
-            self.update_quest_tracker(number);
+        let name = String::from_utf8_lossy(name);
+        let name = name
+            .trim_start_matches(NPC_NAME_MARK)
+            .trim_end_matches('\0');
+        if name.is_empty() {
+            return;
         }
+        let npcs = self.content.npc_talk_names.npcs(name).to_vec();
+        if npcs.is_empty() {
+            self.quest_event(number, crate::objectives::Event::Talked(name), now_ms);
+        }
+        for npc in &npcs {
+            self.quest_event(number, crate::objectives::Event::Talked(npc), now_ms);
+        }
+        self.update_quest_tracker(number);
     }
 
     /// Player `number` (`entity`) accepts the quest whose lowercase id has the CRC-32

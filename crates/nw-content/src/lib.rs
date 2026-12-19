@@ -65,6 +65,7 @@ pub mod mounts;
 pub mod music;
 pub mod music_charts;
 pub mod mutations;
+pub mod npc_talk_names;
 pub mod objective_limits;
 pub mod outpost_structures;
 pub mod passive_abilities;

@@ -962,7 +962,9 @@ impl SimWorld {
             kind: TALK_KIND,
             gatherable: None,
         };
-        let name = format!("{NPC_MARK}{npc}");
+        // the client names the npc by its talk name, which its variants share
+        let talk_name = self.content.npc_talk_names.talk_name(npc).unwrap_or(npc);
+        let name = format!("{NPC_MARK}{talk_name}");
         self.interact(connection, request, name.as_bytes(), now_ms);
     }
 
@@ -7444,18 +7446,18 @@ mod tests {
         );
     }
 
-    /// Client rows of `1605_0501_miraclesmadness`: `HaveAndReturn_3_CharmionsJournal` drops
-    /// nothing itself; its sibling journal tasks drop the journals from containers.
+    /// Client rows of `16_Side_29_BathSalts`: the kill row's sand also comes from the
+    /// containers of its sibling loot row.
     #[test]
     fn an_item_that_a_task_of_the_quest_drops_from_containers_is_a_container_drop() {
-        const JOURNAL: &str = "1651_0101_CharmionsJournal";
-        const COUNT: u32 = 3;
+        const SAND: &str = "16_Side_29_EmbalmingSand";
+        const COUNT: u32 = 5;
         let (world, level) = walk_world();
         let step = |container_item| WaitingStep {
-            quest: "1605_0501_miraclesmadness".to_owned(),
-            task: "1605_0501_d_02_02_01_HaveAndReturn_3_CharmionsJournal".to_owned(),
+            quest: "16_Side_29_BathSalts".to_owned(),
+            task: "16_Side_29_BathSalts_2a_collectsalts_kill".to_owned(),
             kind: TaskKind::HaveItems {
-                item: JOURNAL.to_owned(),
+                item: SAND.to_owned(),
                 count: COUNT,
                 returned: true,
                 drop: None,
@@ -7468,7 +7470,7 @@ mod tests {
         assert_eq!(
             world.walk_plan(&level, &step(true), at(CELL_M / 2.0)),
             StepPlan::Item {
-                item: JOURNAL.to_owned(),
+                item: SAND.to_owned(),
                 count: COUNT,
                 gathered: false,
                 source: "a container drop".to_owned(),

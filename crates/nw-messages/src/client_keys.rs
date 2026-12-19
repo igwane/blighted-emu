@@ -159,6 +159,18 @@ pub const PAD_BLOCK_KEYS: KeySets = KeySets {
     hold: &[126, 135, 307, 466, 468, 586],
     release: &[548, 562],
 };
+/// `block_depressed`, the input the block key holds from its press to its release on both
+/// devices: in the press and hold sets of [`BLOCK_KEYS`] and [`PAD_BLOCK_KEYS`] and in no
+/// release set. The client's profile (`libs/config/defaultprofile.xml`) binds it apart from
+/// `aim_draw` ([`AIM_HELD_INPUT`]), on the same key by default (`mouse2`, the pad's left
+/// trigger), so a player who rebinds block moves it alone. Observed: a player who rebound block
+/// and not aim could not block while the server read `aim_draw` as the block (report
+/// 2026-12-15). The action lists read the block by this name too.
+pub const BLOCK_HELD_INPUT: u32 = 466;
+/// `aim_draw`, the input the aim key holds from its press to its release on both devices: in
+/// the press and hold sets of [`BLOCK_KEYS`] and [`PAD_BLOCK_KEYS`] (the default binds put aim
+/// and block on one key) and in no release set. A weapon that aims (a bow, a gun) draws by it.
+pub const AIM_HELD_INPUT: u32 = 126;
 /// The jump key, `space` (`jump`, `sprint`, `mount_jump`, `shift_mod`, ... on its press;
 /// `jump_hold`, `sprint_hold`, `sprint_held_delay` held, from the second record). Observed: the
 /// press set in 12 of 12 keyboard presses, the hold set in 104 of 104 held records, the release
@@ -852,7 +864,7 @@ mod tests {
             |device, key| record(rest(device).slots_after(&rest(device).with_keys(&[key])));
         let both = [InputDevice::Keys, InputDevice::Pad];
         let presses: [(ClientKey, &[InputDevice], Reads); 17] = [
-            (ClientKey::Block, &both, InputRecord::blocking),
+            (ClientKey::Block, &both, InputRecord::block_held),
             (ClientKey::Dodge, &both, InputRecord::dodging),
             (ClientKey::Attack, &both, InputRecord::attack_pressed),
             (ClientKey::Jump, &both, |record| record.move_keys().jump),
@@ -913,7 +925,8 @@ mod tests {
                 released(device, ClientKey::Attack).attack_released(),
                 "{device:?}"
             );
-            assert!(held(device, ClientKey::Block).blocking(), "{device:?}");
+            assert!(held(device, ClientKey::Block).block_held(), "{device:?}");
+            assert!(held(device, ClientKey::Block).aim_held(), "{device:?}");
             assert!(held(device, ClientKey::Jump).move_keys().jump, "{device:?}");
         }
         assert!(

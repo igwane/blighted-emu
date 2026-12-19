@@ -7,7 +7,7 @@
 //! hard link is never written through.
 
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -277,11 +277,10 @@ pub struct ContentFile {
 
 impl ContentFile {
     /// The file's path in a build folder, with [`LEVEL_PLACEHOLDER`] for a level-scoped file
-    /// (`levels/<level>/world.bin`).
+    /// (`levels/<level>/world.bin`). A logical content path (a manifest key and a README entry),
+    /// so it uses `/` on every platform ([`slash_path`]).
     pub fn pattern(&self) -> String {
-        relative_path(self, Some(LEVEL_PLACEHOLDER))
-            .to_string_lossy()
-            .into_owned()
+        slash_path(&relative_path(self, Some(LEVEL_PLACEHOLDER)))
     }
 
     /// The file's extension with its dot (`.json`).
@@ -1396,6 +1395,17 @@ pub fn is_temp_file(path: &Path) -> bool {
         .is_some_and(|extension| extension == TEMP_EXTENSION)
 }
 
+/// `path` with `/` between its parts on every platform: a logical content path (a manifest key,
+/// a design path). Only the platform separator changes, so on Linux a `\` in a file name stays.
+pub fn slash_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if MAIN_SEPARATOR == '/' {
+        text.into_owned()
+    } else {
+        text.replace(MAIN_SEPARATOR, "/")
+    }
+}
+
 fn create_parent(path: &Path) -> std::io::Result<()> {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => std::fs::create_dir_all(parent),
@@ -1637,6 +1647,7 @@ mod tests {
         assert!(temp_files(dir.path()).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn linking_a_file_that_is_already_the_link_leaves_no_temporary_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -1649,6 +1660,25 @@ mod tests {
         assert!(temp_files(dir.path()).is_empty());
     }
 
+    #[test]
+    fn a_slash_path_joins_its_parts_with_a_slash() {
+        let joined = Path::new("levels")
+            .join(LEVEL_PLACEHOLDER)
+            .join("world.bin");
+        assert_eq!(
+            slash_path(&joined),
+            format!("levels/{LEVEL_PLACEHOLDER}/world.bin")
+        );
+    }
+
+    /// On Linux `\\` is a file name character, not a separator, so it stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_slash_path_keeps_a_backslash_in_a_unix_file_name() {
+        assert_eq!(slash_path(Path::new("a\\b/c")), "a\\b/c");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn writing_the_same_bytes_leaves_the_file_as_it_is() {
         let dir = tempfile::tempdir().unwrap();

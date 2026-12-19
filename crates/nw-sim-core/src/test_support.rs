@@ -1,8 +1,41 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Grounds for tests (feature `test-util`).
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+use nw_world::WorldFile;
+
+use crate::LevelGround;
 pub use crate::movement::NoGround;
 use crate::movement::{Ground, Position};
+
+/// The ground of `level` of the installed content as its players walk it
+/// ([`crate::player_level_ground`] on [`nw_content::layout::repo_layout`]) and its sea height,
+/// m: read once per test program and shared by its tests. Each test read the level files
+/// (`newworld_vitaeeterna`: 510 MB of world file, 144 MB of collision) for itself: 23 s and
+/// 1.1 GB each in a test build, and side by side they took all the memory of the host
+/// (2026-12-15: a run held 16 GB and 25 GB of swap for 5 h).
+///
+/// # Panics
+///
+/// Panics when the level does not read from the installed content.
+#[must_use]
+pub fn installed_player_ground(level: &str) -> (LevelGround<Arc<WorldFile>>, f32) {
+    type Grounds = HashMap<String, (LevelGround<Arc<WorldFile>>, f32)>;
+    static GROUNDS: OnceLock<Mutex<Grounds>> = OnceLock::new();
+    let mut grounds = GROUNDS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    grounds
+        .entry(level.to_owned())
+        .or_insert_with(|| {
+            crate::player_level_ground(&nw_content::layout::repo_layout(), level)
+                .unwrap_or_else(|error| panic!("level {level}: {error}"))
+        })
+        .clone()
+}
 
 /// A level with flat ground at one height everywhere.
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -1,0 +1,22 @@
+[package]
+name = "retail-bot-offline"
+version = "0.1.0"
+description = "Plays a retail window on a world in the same process, on a stepped clock, and judges it with the retail bot's judge."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+nw-capture.workspace = true
+nw-carrier.workspace = true
+nw-reflect.workspace = true
+nw-rep-client.workspace = true
+nw-sim-core.workspace = true
+retail-bot.workspace = true
+sim.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

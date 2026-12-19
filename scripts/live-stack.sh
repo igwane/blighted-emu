@@ -81,7 +81,12 @@ readonly DEFAULT_SIM_TICK_THREADS=4
 readonly SIM_MAX_PLAYERS=4000
 # Bots log in fast and all from this PC: room for 10,000 of them (the M5 load test settings).
 readonly LOGIN_FAIL_LIMIT=50000
-readonly GATEWAY_WORKERS=12
+# More than one gateway worker needs SO_REUSEPORT, which is Unix-only; on Windows the gateway
+# can only run a single worker.
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) readonly GATEWAY_WORKERS=1 ;;
+  *) readonly GATEWAY_WORKERS=12 ;;
+esac
 readonly GATEWAY_MAX_CONNECTIONS=12000
 readonly HANDSHAKES_PER_IP_PER_SECOND=1000
 # The sim joins after the director runs; the gateway starts after the sim has its cells.

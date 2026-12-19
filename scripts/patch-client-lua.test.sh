@@ -173,6 +173,12 @@ fake_oodle="/bin/true"
 if [[ ! -x "$fake_oodle" ]]; then
     fake_oodle="$(command -v true)"
 fi
+# The tool runs under whatever python3 the shebang resolves to. On Windows that is a
+# native Python that wants a Windows path, so translate it with cygpath when available
+# (a no-op on Linux, where python3 is native and /bin/true already resolves).
+if command -v cygpath >/dev/null 2>&1; then
+    fake_oodle="$(cygpath -w "$fake_oodle")"
+fi
 
 "$tool" "$assets" --oodle-tool "$fake_oodle"
 "$tool" "$assets" --oodle-tool "$fake_oodle" --verify

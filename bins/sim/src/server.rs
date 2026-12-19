@@ -521,8 +521,6 @@ struct Loop {
     sims: Publisher<InputBatch>,
     /// Gateway outputs of this tick, per gateway, in order.
     pending_outputs: BTreeMap<BusId, Vec<GatewayOutput>>,
-    /// The half tick ([`TickClock::half_deadline_us`]) whose state copies went last.
-    half_tick_sent_us: Option<u64>,
     /// The wall time of the last world tick's work, us: a late tick's warn line names it.
     last_tick_us: u64,
     /// Inputs to send on, per sim, in order.
@@ -645,7 +643,6 @@ pub async fn serve(
         outputs: Publisher::start(bus.clone(), OUTPUT_QUEUE),
         sims: Publisher::start(bus.clone(), SIM_QUEUE),
         pending_outputs: BTreeMap::new(),
-        half_tick_sent_us: None,
         last_tick_us: 0,
         pending_forwards: BTreeMap::new(),
         direct: HashSet::new(),
@@ -1078,367 +1075,44 @@ impl Loop {
         }
     }
 
-    /// Reads one client message: an input (1589), a respawn request (1938), a lookup
-    /// ([`LookupRequest`]) or a facet call of the level flow ([`ClientFacetMsg`]); every other
-    /// type is counted and ignored. The
-    /// messages it makes wait in the world for the next tick. Bad bytes are counted and never
-    /// close the connection.
+    /// Reads one client message ([`client_message`]) and does the work it left for the loop.
     fn client_message(&mut self, connection: &ConnectionRef, bytes: &[u8]) {
-        let Ok(envelope) = Envelope::decode(bytes) else {
-            metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
-            return;
-        };
-        if says_in_game(envelope.type_index()) {
-            self.world.heard_from(connection);
-        }
         // An input times its own parts ([`SimWorld::client_input`]); every other message is
         // [`InputPart::Other`].
         let started = Instant::now();
-        let is_input = envelope.type_index() == Some(RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX);
-        match envelope.type_index() {
-            Some(RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX) => {
-                self.client_input(connection, &envelope.body);
-            }
-            Some(REQUEST_RESPAWN_TYPE_INDEX) => self.respawn_request(connection, &envelope.body),
-            Some(SPREADSHOT_REQUEST_TYPE_INDEX) => self.spreadshot(connection, &envelope.body),
-            Some(index)
-                if index != nw_messages::lookups::REQUEST_LOBBY_COUNTS_TYPE_INDEX
-                    && let Some(request) = LookupRequest::decode(index, &envelope.body) =>
-            {
-                match request {
-                    Ok(request) => self.world.lookup(connection, &request),
-                    Err(error) => {
-                        metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
-                        tracing::warn!(type_index = index, %error, "lookup does not read");
-                    }
-                }
-            }
-            Some(index) if let Some(call) = GmClientMsg::decode(index, &envelope.body) => {
-                match call {
-                    Ok(call) => self.world.gm_call(connection, call, self.now_ms()),
-                    Err(error) => {
-                        metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
-                        tracing::warn!(
-                            type_index = index,
-                            %error,
-                            body = %hex_of(&envelope.body),
-                            "GM call does not read"
-                        );
-                    }
-                }
-            }
-            Some(index)
-                if let Some(request) = MetaAchievementRequest::decode(index, &envelope.body) =>
-            {
-                match request {
-                    Ok(request) => self.world.meta_achievement_call(connection, &request),
-                    Err(error) => {
-                        metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
-                        tracing::warn!(
-                            type_index = index,
-                            %error,
-                            body = %hex_of(&envelope.body),
-                            "meta achievement call does not read"
-                        );
-                    }
-                }
-            }
-            Some(index) if let Some(request) = SetPronounRequest::decode(index, &envelope.body) => {
-                match request {
-                    Ok(request) => self.world.set_pronoun(connection, &request),
-                    Err(error) => {
-                        metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
-                        tracing::warn!(type_index = index, %error, "pronoun choice does not read");
-                    }
-                }
-            }
-            Some(index) if let Some(request) = SetTitleRequest::decode(index, &envelope.body) => {
-                match request {
-                    Ok(request) => self.world.set_title(connection, &request),
-                    Err(error) => {
-                        metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
-                        tracing::warn!(type_index = index, %error, "title choice does not read");
-                    }
-                }
-            }
-            Some(index)
-                if let Some(request) = SetChattingStateRequest::decode(index, &envelope.body) =>
-            {
-                match request {
-                    Ok(request) => {
-                        self.world
-                            .set_chatting_state(connection, &request, self.now_ms());
-                    }
-                    Err(error) => {
-                        metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
-                        tracing::warn!(type_index = index, %error, "chatting state does not read");
-                    }
-                }
-            }
-            Some(index) if let Some(call) = MountClientMsg::decode(index, &envelope.body) => {
-                match call {
-                    Ok(call) => self.world.mount_call(connection, call, self.now_ms()),
-                    Err(error) => {
-                        metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
-                        tracing::warn!(
-                            type_index = index,
-                            %error,
-                            body = %hex_of(&envelope.body),
-                            "mount call does not read"
-                        );
-                    }
-                }
-            }
-            Some(index) if let Some(call) = PointsClientMsg::decode(index, &envelope.body) => {
-                match call {
-                    Ok(call) => self.world.points_call(connection, call),
-                    Err(error) => {
-                        metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
-                        tracing::warn!(
-                            type_index = index,
-                            %error,
-                            body = %hex_of(&envelope.body),
-                            "point call does not read"
-                        );
-                    }
-                }
-            }
-            Some(nw_messages::notifications::NOTIFICATION_SENT_TYPE_INDEX) => {
-                match nw_messages::NotificationSentMsg::decode(&envelope.body) {
-                    Ok(sent) => self.world.notification_sent(connection, sent.notification),
-                    Err(error) => bad_call(
-                        nw_messages::notifications::NOTIFICATION_SENT_TYPE_INDEX,
-                        &error,
-                        &envelope.body,
-                    ),
-                }
-            }
-            Some(index)
-                if let Some(call) = ConversationClientMsg::decode(index, &envelope.body) =>
-            {
-                match call {
-                    Ok(call) => self
-                        .world
-                        .conversation_call(connection, call, self.now_ms()),
-                    Err(error) => bad_call(index, &error, &envelope.body),
-                }
-            }
-            Some(index)
-                if let Some(call) = ObjectiveInteractorClientMsg::decode(index, &envelope.body) =>
-            {
-                match call {
-                    Ok(call) => self.world.board_call(connection, call, self.now_ms()),
-                    Err(error) => bad_call(index, &error, &envelope.body),
-                }
-            }
-            Some(index) if let Some(call) = ItemCallMsg::decode(index, &envelope.body) => {
-                match call {
-                    Ok(call) => {
-                        tracing::debug!(?call, "client item call");
-                        self.world.item_call(connection, call, self.now_ms());
-                    }
-                    Err(error) => bad_call(index, &error, &envelope.body),
-                }
-            }
-            Some(index) if let Some(call) = TransmogClientMsg::decode(index, &envelope.body) => {
-                match call {
-                    Ok(call) => self.world.transmog_call(connection, call),
-                    Err(error) => bad_call(index, &error, &envelope.body),
-                }
-            }
-            Some(index) if let Some(call) = ItemRepairMsg::decode(index, &envelope.body) => {
-                match call {
-                    Ok(call) => self.world.repair_call(connection, call),
-                    Err(error) => bad_call(index, &error, &envelope.body),
-                }
-            }
-            Some(index) if let Some(option) = ClientOptionMsg::decode(index, &envelope.body) => {
-                match option {
-                    Ok(option) => self.world.client_option(connection, &option),
-                    Err(error) => bad_call(index, &error, &envelope.body),
-                }
-            }
-            Some(index) if let Some(request) = TitleRequest::decode(index, &envelope.body) => {
-                match request {
-                    Ok(request) => self.title_call(connection, request),
-                    Err(error) => bad_call(index, &error, &envelope.body),
-                }
-            }
-            Some(index) if let Some(request) = PlayerDataRequest::decode(index, &envelope.body) => {
-                match request {
-                    Ok(request) => self.player_data_call(connection, request),
-                    Err(error) => bad_call(index, &error, &envelope.body),
-                }
-            }
-            Some(index) if let Some(request) = GuildsRequest::decode(index, &envelope.body) => {
-                match request {
-                    Ok(request) => self.guilds_call(connection, &request),
-                    Err(error) => bad_call(index, &error, &envelope.body),
-                }
-            }
-            Some(index) if let Some(call) = TravelClientMsg::decode(index, &envelope.body) => {
-                match call {
-                    Ok(call) => self.world.travel_call(connection, call, self.now_ms()),
-                    Err(error) => bad_call(index, &error, &envelope.body),
-                }
-            }
-            Some(index) if let Some(call) = FishingClientMsg::decode(index, &envelope.body) => {
-                match call {
-                    Ok(call) => self.world.fishing_call(connection, call),
-                    Err(error) => bad_call(index, &error, &envelope.body),
-                }
-            }
-            Some(index) if let Some(call) = MusicClientMsg::decode(index, &envelope.body) => {
-                match call {
-                    Ok(call) => self.world.music_call(connection, call, self.now_ms()),
-                    Err(error) => bad_call(index, &error, &envelope.body),
-                }
-            }
-            Some(index) if SocialCall::is_call(index) => {
-                match self
-                    .world
-                    .gm_chat(connection, index, &envelope.body, self.now_ms())
-                {
-                    Some(GmChat::Answered) => {}
-                    Some(GmChat::Kick(entity)) => {
-                        let reply = self.kick(entity);
-                        self.world.answer_gm_chat(connection, answer_lines(reply));
-                    }
-                    // A leave in a war's instance leaves the war (`world::war_fight`).
-                    None if index == nw_messages::social::groups::LEAVE_GROUP_TYPE_INDEX
-                        && self.world.leave_war(connection) => {}
-                    None => {
-                        if let Some(Ok((
-                            _,
-                            SocialCall::Player(PlayerCall::StreamerMode { settings }),
-                        ))) = SocialCall::decode(index, &envelope.body)
-                        {
-                            self.world.note_streamer_mode(connection, settings);
-                        }
-                        if let Some(character) = self.world.character_of(connection) {
-                            self.pending_social.push(SocialInput::Call {
-                                character,
-                                type_index: index,
-                                body: envelope.body.clone(),
-                            });
-                        }
-                    }
-                }
-            }
-            Some(index) if let Some(call) = GameModeClientMsg::decode(index, &envelope.body) => {
-                match call {
-                    Ok(call) => self.world.game_mode_call(connection, call),
-                    Err(error) => bad_call(index, &error, &envelope.body),
-                }
-            }
-            Some(index) if let Some(call) = WarClientMsg::decode(index, &envelope.body) => {
-                match call {
-                    Ok(call) => self.world.war_call(connection, call),
-                    Err(error) => bad_call(index, &error, &envelope.body),
-                }
-            }
-            Some(index) if let Some(call) = TurretClientMsg::decode(index, &envelope.body) => {
-                match call {
-                    Ok(call) => {
-                        let now_ms = self.now_ms();
-                        for result in self.world.turret_call(connection, call, now_ms) {
-                            self.attack_result(result);
-                        }
-                    }
-                    Err(error) => bad_call(index, &error, &envelope.body),
-                }
-            }
-            Some(index)
-                if let Some(call) = BuildDefensiveStructureMsg::decode(index, &envelope.body) =>
-            {
-                match call {
-                    Ok(call) => {
-                        let now_ms = self.now_ms();
-                        self.world
-                            .build_defensive_structure(connection, &call, now_ms);
-                    }
-                    Err(error) => bad_call(index, &error, &envelope.body),
-                }
-            }
-            Some(index) if let Some(call) = WarSignupClientMsg::decode(index, &envelope.body) => {
-                match call {
-                    Ok(call) => self.world.war_signup_call(connection, call),
-                    Err(error) => bad_call(index, &error, &envelope.body),
-                }
-            }
-            Some(index) if let Some(call) = PayUpkeepCostMsg::decode(index, &envelope.body) => {
-                match call {
-                    Ok(call) => {
-                        let payment = self.world.pay_upkeep_call(connection, &call, unix_ms());
-                        self.pending_social.extend(payment);
-                    }
-                    Err(error) => bad_call(index, &error, &envelope.body),
-                }
-            }
-            Some(index) if let Some(call) = TownProjectCallMsg::decode(index, &envelope.body) => {
-                match call {
-                    Ok(call) => {
-                        let input = self.world.town_project_call(connection, &call, unix_ms());
-                        self.pending_social.extend(input);
-                    }
-                    Err(error) => bad_call(index, &error, &envelope.body),
-                }
-            }
-            Some(index) if let Some(call) = ArenaClientMsg::decode(index, &envelope.body) => {
-                match call {
-                    Ok(call) => self.world.arena_call(connection, call, self.now_ms()),
-                    Err(error) => bad_call(index, &error, &envelope.body),
-                }
-            }
-            Some(index) if let Some(call) = EconomyCall::decode(index, &envelope.body) => {
-                match call {
-                    Ok(call) => self.world.economy_call(connection, call),
-                    Err(error) => bad_call(index, &error, &envelope.body),
-                }
-            }
-            Some(index) if let Some(facet) = ClientFacetMsg::decode(index, &envelope.body) => {
-                match facet {
-                    Ok(facet) => {
-                        tracing::debug!(?facet, "client facet call");
-                        if let Err(error) =
-                            self.world.facet_message(connection, facet, self.now_ms())
-                        {
-                            tracing::warn!(%error, "facet answer not sent");
-                        }
-                    }
-                    Err(_) => metrics::counter!(METRIC_BAD_MESSAGES).increment(1),
-                }
-            }
-            _ => {
-                tracing::debug!(
-                    type_id = ?envelope.type_id,
-                    body = %hex_of(&envelope.body),
-                    "ignored client message"
-                );
-                metrics::counter!(METRIC_IGNORED_MESSAGES).increment(1);
-            }
-        }
-        if !is_input {
-            input_part(InputPart::Other, started);
-        }
-    }
-
-    /// Reads the player's input message ([`SimWorld::client_input`]) and counts its move and its
-    /// attacks.
-    fn client_input(&mut self, connection: &ConnectionRef, body: &[u8]) {
-        let Ok(input) = ClientInputMsg::decode(body) else {
-            metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+        let since = self.started;
+        let Some(dispatched) = client_message(&mut self.world, connection, bytes, || {
+            u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+        }) else {
             return;
         };
-        let outcome = self.world.client_input(connection, &input, self.now_ms());
-        if let Some((result, next)) = outcome.moved {
-            count_move(connection, result, next);
+        for call in dispatched.calls {
+            match call {
+                LoopCall::InputAttacks(results) => {
+                    let attacks_started = Instant::now();
+                    for result in results {
+                        self.attack_result(result);
+                    }
+                    input_part(InputPart::Attack, attacks_started);
+                }
+                LoopCall::Attacks(results) => {
+                    for result in results {
+                        self.attack_result(result);
+                    }
+                }
+                LoopCall::Kick(entity) => {
+                    let reply = self.kick(entity);
+                    self.world.answer_gm_chat(connection, answer_lines(reply));
+                }
+                LoopCall::Title(request) => self.title_call(connection, request),
+                LoopCall::PlayerData(request) => self.player_data_call(connection, request),
+                LoopCall::Guilds(request) => self.guilds_call(connection, &request),
+                LoopCall::Social(input) => self.pending_social.push(input),
+            }
         }
-        let started = Instant::now();
-        for result in outcome.attacks {
-            self.attack_result(result);
+        if !dispatched.is_input {
+            input_part(InputPart::Other, started);
         }
-        input_part(InputPart::Attack, started);
     }
 
     /// Answers a title call (4143 → 4147, 4144): the titles the player earned now are stored
@@ -1709,50 +1383,6 @@ impl Loop {
         for message in outgoing {
             self.send(message);
         }
-    }
-
-    /// The player fires a spread shot (ranged note).
-    fn spreadshot(&mut self, connection: &ConnectionRef, body: &[u8]) {
-        let Ok(request) = SpreadshotRequestMsg::decode(body) else {
-            metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
-            return;
-        };
-        let now_ms = self.now_ms();
-        tracing::debug!(pellets = request.pellets.len(), "spread shot");
-        let results = self.world.spreadshot(connection, &request, now_ms);
-        if results.iter().any(Result::is_ok) {
-            self.world.shoot_at_quest_objects(connection, now_ms);
-        }
-        for result in results {
-            self.attack_result(result);
-        }
-    }
-
-    /// The dead player asks to live again (M6-B spec section 8.2).
-    fn respawn_request(&mut self, connection: &ConnectionRef, body: &[u8]) {
-        let Ok(request) = RequestRespawnMsg::decode(body) else {
-            metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
-            return;
-        };
-        let point = request.respawn_point();
-        let result = match self.world.request_respawn(connection, point, self.now_ms()) {
-            Ok(at) => {
-                tracing::info!(
-                    target: PLAY_TARGET,
-                    ?point,
-                    x = at.x,
-                    y = at.y,
-                    z = at.z,
-                    "respawned"
-                );
-                RESPAWNED
-            }
-            Err(refusal) => {
-                tracing::info!(?point, reason = refusal.reason(), "respawn refused");
-                refusal.reason()
-            }
-        };
-        metrics::counter!(METRIC_RESPAWNS, RESULT_LABEL => result).increment(1);
     }
 
     /// A handoff message at the loop's turn for it: its wait is counted, then it is read.
@@ -2085,12 +1715,8 @@ impl Loop {
         if due.count == 0 {
             // Half a tick after a tick, the copies of the tick's remote states go: with the
             // ticks, a steady beat of about 16.7 ms (`world/remote_now.rs`).
-            let half = clock
-                .half_deadline_us()
-                .filter(|half| now_us >= *half && self.half_tick_sent_us != Some(*half));
-            if let Some(half) = half {
+            if clock.half_due(now_us) {
                 times.time(LoopPart::Half, || {
-                    self.half_tick_sent_us = Some(half);
                     let states = self.world.states_now(now_ms);
                     self.send_between_ticks(states);
                 });
@@ -2868,6 +2494,429 @@ impl Loop {
             );
         }
     }
+}
+
+/// Work of a client message that needs the server loop ([`client_message`]).
+pub enum LoopCall {
+    /// The attacks of an input message (timed as [`InputPart::Attack`]).
+    InputAttacks(Vec<Result<AttackOutcome, AttackRefusal>>),
+    /// Other attacks (a spread shot, a turret).
+    Attacks(Vec<Result<AttackOutcome, AttackRefusal>>),
+    /// A game master's kick of the player of an entity, answered in the GM chat.
+    Kick(u64),
+    /// A title request (database).
+    Title(TitleRequest),
+    /// A player data request (database for players of other sims).
+    PlayerData(PlayerDataRequest),
+    /// A company look-up (database).
+    Guilds(GuildsRequest),
+    /// An input for the social service.
+    Social(SocialInput),
+}
+
+/// What [`client_message`] read.
+pub struct Dispatched {
+    /// Whether it was an input message (it times its own parts).
+    pub is_input: bool,
+    /// The work it left for the loop, in its order.
+    pub calls: Vec<LoopCall>,
+}
+
+/// Reads one client message of the player of `connection` at the loop time `now_ms`: an input (1589), a respawn request (1938), a lookup
+/// ([`LookupRequest`]) or a facet call of the level flow ([`ClientFacetMsg`]); every other
+/// type is counted and ignored. The
+/// messages it makes wait in the world for the next tick. Bad bytes are counted and never
+/// close the connection. What needs the loop's database, bus or social link comes back as
+/// [`LoopCall`]s; `None` for bytes that do not read.
+pub fn client_message(
+    world: &mut SimWorld,
+    connection: &ConnectionRef,
+    bytes: &[u8],
+    now_ms: impl Fn() -> u64,
+) -> Option<Dispatched> {
+    let Ok(envelope) = Envelope::decode(bytes) else {
+        metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+        return None;
+    };
+    let mut calls = Vec::new();
+    if says_in_game(envelope.type_index()) {
+        world.heard_from(connection);
+    }
+    let is_input = envelope.type_index() == Some(RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX);
+    match envelope.type_index() {
+        Some(RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX) => {
+            calls.extend(client_input(world, connection, &envelope.body, &now_ms));
+        }
+        Some(REQUEST_RESPAWN_TYPE_INDEX) => {
+            respawn_request(world, connection, &envelope.body, &now_ms)
+        }
+        Some(SPREADSHOT_REQUEST_TYPE_INDEX) => {
+            calls.extend(spreadshot(world, connection, &envelope.body, &now_ms));
+        }
+        Some(index)
+            if index != nw_messages::lookups::REQUEST_LOBBY_COUNTS_TYPE_INDEX
+                && let Some(request) = LookupRequest::decode(index, &envelope.body) =>
+        {
+            match request {
+                Ok(request) => world.lookup(connection, &request),
+                Err(error) => {
+                    metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+                    tracing::warn!(type_index = index, %error, "lookup does not read");
+                }
+            }
+        }
+        Some(index) if let Some(call) = GmClientMsg::decode(index, &envelope.body) => match call {
+            Ok(call) => world.gm_call(connection, call, now_ms()),
+            Err(error) => {
+                metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+                tracing::warn!(
+                    type_index = index,
+                    %error,
+                    body = %hex_of(&envelope.body),
+                    "GM call does not read"
+                );
+            }
+        },
+        Some(index)
+            if let Some(request) = MetaAchievementRequest::decode(index, &envelope.body) =>
+        {
+            match request {
+                Ok(request) => world.meta_achievement_call(connection, &request),
+                Err(error) => {
+                    metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+                    tracing::warn!(
+                        type_index = index,
+                        %error,
+                        body = %hex_of(&envelope.body),
+                        "meta achievement call does not read"
+                    );
+                }
+            }
+        }
+        Some(index) if let Some(request) = SetPronounRequest::decode(index, &envelope.body) => {
+            match request {
+                Ok(request) => world.set_pronoun(connection, &request),
+                Err(error) => {
+                    metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+                    tracing::warn!(type_index = index, %error, "pronoun choice does not read");
+                }
+            }
+        }
+        Some(index) if let Some(request) = SetTitleRequest::decode(index, &envelope.body) => {
+            match request {
+                Ok(request) => world.set_title(connection, &request),
+                Err(error) => {
+                    metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+                    tracing::warn!(type_index = index, %error, "title choice does not read");
+                }
+            }
+        }
+        Some(index)
+            if let Some(request) = SetChattingStateRequest::decode(index, &envelope.body) =>
+        {
+            match request {
+                Ok(request) => {
+                    world.set_chatting_state(connection, &request, now_ms());
+                }
+                Err(error) => {
+                    metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+                    tracing::warn!(type_index = index, %error, "chatting state does not read");
+                }
+            }
+        }
+        Some(index) if let Some(call) = MountClientMsg::decode(index, &envelope.body) => match call
+        {
+            Ok(call) => world.mount_call(connection, call, now_ms()),
+            Err(error) => {
+                metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+                tracing::warn!(
+                    type_index = index,
+                    %error,
+                    body = %hex_of(&envelope.body),
+                    "mount call does not read"
+                );
+            }
+        },
+        Some(index) if let Some(call) = PointsClientMsg::decode(index, &envelope.body) => {
+            match call {
+                Ok(call) => world.points_call(connection, call),
+                Err(error) => {
+                    metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+                    tracing::warn!(
+                        type_index = index,
+                        %error,
+                        body = %hex_of(&envelope.body),
+                        "point call does not read"
+                    );
+                }
+            }
+        }
+        Some(nw_messages::notifications::NOTIFICATION_SENT_TYPE_INDEX) => {
+            match nw_messages::NotificationSentMsg::decode(&envelope.body) {
+                Ok(sent) => world.notification_sent(connection, sent.notification),
+                Err(error) => bad_call(
+                    nw_messages::notifications::NOTIFICATION_SENT_TYPE_INDEX,
+                    &error,
+                    &envelope.body,
+                ),
+            }
+        }
+        Some(index) if let Some(call) = ConversationClientMsg::decode(index, &envelope.body) => {
+            match call {
+                Ok(call) => world.conversation_call(connection, call, now_ms()),
+                Err(error) => bad_call(index, &error, &envelope.body),
+            }
+        }
+        Some(index)
+            if let Some(call) = ObjectiveInteractorClientMsg::decode(index, &envelope.body) =>
+        {
+            match call {
+                Ok(call) => world.board_call(connection, call, now_ms()),
+                Err(error) => bad_call(index, &error, &envelope.body),
+            }
+        }
+        Some(index) if let Some(call) = ItemCallMsg::decode(index, &envelope.body) => match call {
+            Ok(call) => {
+                tracing::debug!(?call, "client item call");
+                world.item_call(connection, call, now_ms());
+            }
+            Err(error) => bad_call(index, &error, &envelope.body),
+        },
+        Some(index) if let Some(call) = TransmogClientMsg::decode(index, &envelope.body) => {
+            match call {
+                Ok(call) => world.transmog_call(connection, call),
+                Err(error) => bad_call(index, &error, &envelope.body),
+            }
+        }
+        Some(index) if let Some(call) = ItemRepairMsg::decode(index, &envelope.body) => {
+            match call {
+                Ok(call) => world.repair_call(connection, call),
+                Err(error) => bad_call(index, &error, &envelope.body),
+            }
+        }
+        Some(index) if let Some(option) = ClientOptionMsg::decode(index, &envelope.body) => {
+            match option {
+                Ok(option) => world.client_option(connection, &option),
+                Err(error) => bad_call(index, &error, &envelope.body),
+            }
+        }
+        Some(index) if let Some(request) = TitleRequest::decode(index, &envelope.body) => {
+            match request {
+                Ok(request) => calls.push(LoopCall::Title(request)),
+                Err(error) => bad_call(index, &error, &envelope.body),
+            }
+        }
+        Some(index) if let Some(request) = PlayerDataRequest::decode(index, &envelope.body) => {
+            match request {
+                Ok(request) => calls.push(LoopCall::PlayerData(request)),
+                Err(error) => bad_call(index, &error, &envelope.body),
+            }
+        }
+        Some(index) if let Some(request) = GuildsRequest::decode(index, &envelope.body) => {
+            match request {
+                Ok(request) => calls.push(LoopCall::Guilds(request)),
+                Err(error) => bad_call(index, &error, &envelope.body),
+            }
+        }
+        Some(index) if let Some(call) = TravelClientMsg::decode(index, &envelope.body) => {
+            match call {
+                Ok(call) => world.travel_call(connection, call, now_ms()),
+                Err(error) => bad_call(index, &error, &envelope.body),
+            }
+        }
+        Some(index) if let Some(call) = FishingClientMsg::decode(index, &envelope.body) => {
+            match call {
+                Ok(call) => world.fishing_call(connection, call),
+                Err(error) => bad_call(index, &error, &envelope.body),
+            }
+        }
+        Some(index) if let Some(call) = MusicClientMsg::decode(index, &envelope.body) => match call
+        {
+            Ok(call) => world.music_call(connection, call, now_ms()),
+            Err(error) => bad_call(index, &error, &envelope.body),
+        },
+        Some(index) if SocialCall::is_call(index) => {
+            match world.gm_chat(connection, index, &envelope.body, now_ms()) {
+                Some(GmChat::Answered) => {}
+                Some(GmChat::Kick(entity)) => calls.push(LoopCall::Kick(entity)),
+                // A leave in a war's instance leaves the war (`world::war_fight`).
+                None if index == nw_messages::social::groups::LEAVE_GROUP_TYPE_INDEX
+                    && world.leave_war(connection) => {}
+                None => {
+                    if let Some(Ok((
+                        _,
+                        SocialCall::Player(PlayerCall::StreamerMode { settings }),
+                    ))) = SocialCall::decode(index, &envelope.body)
+                    {
+                        world.note_streamer_mode(connection, settings);
+                    }
+                    if let Some(character) = world.character_of(connection) {
+                        calls.push(LoopCall::Social(SocialInput::Call {
+                            character,
+                            type_index: index,
+                            body: envelope.body.clone(),
+                        }));
+                    }
+                }
+            }
+        }
+        Some(index) if let Some(call) = GameModeClientMsg::decode(index, &envelope.body) => {
+            match call {
+                Ok(call) => world.game_mode_call(connection, call),
+                Err(error) => bad_call(index, &error, &envelope.body),
+            }
+        }
+        Some(index) if let Some(call) = WarClientMsg::decode(index, &envelope.body) => match call {
+            Ok(call) => world.war_call(connection, call),
+            Err(error) => bad_call(index, &error, &envelope.body),
+        },
+        Some(index) if let Some(call) = TurretClientMsg::decode(index, &envelope.body) => {
+            match call {
+                Ok(call) => {
+                    let now_ms = now_ms();
+                    calls.push(LoopCall::Attacks(
+                        world.turret_call(connection, call, now_ms),
+                    ));
+                }
+                Err(error) => bad_call(index, &error, &envelope.body),
+            }
+        }
+        Some(index)
+            if let Some(call) = BuildDefensiveStructureMsg::decode(index, &envelope.body) =>
+        {
+            match call {
+                Ok(call) => {
+                    let now_ms = now_ms();
+                    world.build_defensive_structure(connection, &call, now_ms);
+                }
+                Err(error) => bad_call(index, &error, &envelope.body),
+            }
+        }
+        Some(index) if let Some(call) = WarSignupClientMsg::decode(index, &envelope.body) => {
+            match call {
+                Ok(call) => world.war_signup_call(connection, call),
+                Err(error) => bad_call(index, &error, &envelope.body),
+            }
+        }
+        Some(index) if let Some(call) = PayUpkeepCostMsg::decode(index, &envelope.body) => {
+            match call {
+                Ok(call) => {
+                    let payment = world.pay_upkeep_call(connection, &call, unix_ms());
+                    calls.extend(payment.into_iter().map(LoopCall::Social));
+                }
+                Err(error) => bad_call(index, &error, &envelope.body),
+            }
+        }
+        Some(index) if let Some(call) = TownProjectCallMsg::decode(index, &envelope.body) => {
+            match call {
+                Ok(call) => {
+                    let input = world.town_project_call(connection, &call, unix_ms());
+                    calls.extend(input.into_iter().map(LoopCall::Social));
+                }
+                Err(error) => bad_call(index, &error, &envelope.body),
+            }
+        }
+        Some(index) if let Some(call) = ArenaClientMsg::decode(index, &envelope.body) => match call
+        {
+            Ok(call) => world.arena_call(connection, call, now_ms()),
+            Err(error) => bad_call(index, &error, &envelope.body),
+        },
+        Some(index) if let Some(call) = EconomyCall::decode(index, &envelope.body) => match call {
+            Ok(call) => world.economy_call(connection, call),
+            Err(error) => bad_call(index, &error, &envelope.body),
+        },
+        Some(index) if let Some(facet) = ClientFacetMsg::decode(index, &envelope.body) => {
+            match facet {
+                Ok(facet) => {
+                    tracing::debug!(?facet, "client facet call");
+                    if let Err(error) = world.facet_message(connection, facet, now_ms()) {
+                        tracing::warn!(%error, "facet answer not sent");
+                    }
+                }
+                Err(_) => metrics::counter!(METRIC_BAD_MESSAGES).increment(1),
+            }
+        }
+        _ => {
+            tracing::debug!(
+                type_id = ?envelope.type_id,
+                body = %hex_of(&envelope.body),
+                "ignored client message"
+            );
+            metrics::counter!(METRIC_IGNORED_MESSAGES).increment(1);
+        }
+    }
+    Some(Dispatched { is_input, calls })
+}
+
+/// Reads the player's input message ([`SimWorld::client_input`]) and counts its move; its
+/// attacks go to the loop.
+fn client_input(
+    world: &mut SimWorld,
+    connection: &ConnectionRef,
+    body: &[u8],
+    now_ms: &impl Fn() -> u64,
+) -> Option<LoopCall> {
+    let Ok(input) = ClientInputMsg::decode(body) else {
+        metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+        return None;
+    };
+    let outcome = world.client_input(connection, &input, now_ms());
+    if let Some((result, next)) = outcome.moved {
+        count_move(connection, result, next);
+    }
+    Some(LoopCall::InputAttacks(outcome.attacks))
+}
+
+/// The player fires a spread shot (ranged note); its attacks go to the loop.
+fn spreadshot(
+    world: &mut SimWorld,
+    connection: &ConnectionRef,
+    body: &[u8],
+    now_ms: &impl Fn() -> u64,
+) -> Option<LoopCall> {
+    let Ok(request) = SpreadshotRequestMsg::decode(body) else {
+        metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+        return None;
+    };
+    let now_ms = now_ms();
+    tracing::debug!(pellets = request.pellets.len(), "spread shot");
+    let results = world.spreadshot(connection, &request, now_ms);
+    if results.iter().any(Result::is_ok) {
+        world.shoot_at_quest_objects(connection, now_ms);
+    }
+    Some(LoopCall::Attacks(results))
+}
+
+/// The dead player asks to live again (M6-B spec section 8.2).
+fn respawn_request(
+    world: &mut SimWorld,
+    connection: &ConnectionRef,
+    body: &[u8],
+    now_ms: &impl Fn() -> u64,
+) {
+    let Ok(request) = RequestRespawnMsg::decode(body) else {
+        metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
+        return;
+    };
+    let point = request.respawn_point();
+    let result = match world.request_respawn(connection, point, now_ms()) {
+        Ok(at) => {
+            tracing::info!(
+                target: PLAY_TARGET,
+                ?point,
+                x = at.x,
+                y = at.y,
+                z = at.z,
+                "respawned"
+            );
+            RESPAWNED
+        }
+        Err(refusal) => {
+            tracing::info!(?point, reason = refusal.reason(), "respawn refused");
+            refusal.reason()
+        }
+    };
+    metrics::counter!(METRIC_RESPAWNS, RESULT_LABEL => result).increment(1);
 }
 
 /// Counts the move of an input message of `connection` at `next`: a place with no ground, a

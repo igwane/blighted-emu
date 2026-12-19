@@ -180,7 +180,8 @@ Changes the game world with no code. Each change is one small design file in `co
 2. Fill in the fields. For a path or a spawn group, right-click the map to add a point.
 3. Save. The file shows in Design files. The game does not change yet.
 4. Apply (top right). It checks every design file, writes the merged game data and restarts the
-   local world. If a check fails, Problems lists it and Apply writes nothing.
+   local world. If a check fails, Problems lists it and Apply writes nothing. On Windows, Apply
+   writes the game data but cannot restart the world: restart the sims yourself.
 
 Every file format is in `content/README.md`.
 

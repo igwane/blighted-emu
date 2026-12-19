@@ -29,6 +29,13 @@ Each crate states its licence in its `Cargo.toml`. `cargo deny check` enforces t
 - Node.js (`just test-web` uses its built-in test runner; no npm packages)
 - Python 3 (`scripts/patch-client.py` and its test)
 - `cargo install --locked cargo-deny cargo-sweep just`
+- Windows builds also need: Visual Studio with the C++ workload (the MSVC toolchain) and
+  Strawberry Perl — the vendored OpenSSL build runs `perl ./Configure`, and the Perl bundled
+  with Git lacks required modules such as `ExtUtils::MakeMaker`. `nasm` is optional (it enables
+  the OpenSSL assembly routines; without it the build uses `no-asm`).
+- On Windows, run the commands of this README in Git Bash: `just` and the scripts in `scripts/`
+  run under bash. `just test-sim-fast` and `just test-sim-slow` need `flock` and `ionice`, so they
+  run on Linux only.
 
 ## Quick start
 
@@ -73,11 +80,19 @@ Apply the database migrations. Do this again after every update:
 target/release/edge-http migrate
 ```
 
-On Linux, give the login server the right to use ports 443 and 80. Do this again after every build:
+On Linux, the login server needs the right to use ports 443 and 80. Give it once to every program of the PC:
+
+```bash
+echo 'net.ipv4.ip_unprivileged_port_start=80' | sudo tee /etc/sysctl.d/60-blighted-ports.conf && sudo sysctl -p /etc/sysctl.d/60-blighted-ports.conf
+```
+
+Or give it to the login server only. Do this again after every build:
 
 ```bash
 sudo setcap 'cap_net_bind_service=+ep' target/release/edge-http
 ```
+
+Windows needs neither: it has no such limit on ports.
 
 Start the servers in this order, each in its own terminal (or as its own service) with the environment file loaded:
 
@@ -116,7 +131,7 @@ Players use the launcher (see "Login server and launcher" and [docs/launcher.md]
 | Command | What it does |
 |---|---|
 | `just check` | Game-data guard, format, lint, test, dependency policy, script tests, web tests |
-| `just test-scripts` | Tests of the shell and Python scripts in `scripts/` |
+| `just test-scripts` | Tests of the shell and Python scripts in `scripts/` (tests needing Linux-only tools skip on other platforms) |
 | `just test-web` | Tests of the admin page code (`bins/blighted-admin/web/*.test.mjs`) |
 | `just size` | Prints the build folder size; fails above 10 GiB |
 | `just clean-old` | Deletes build files older than 7 days |
@@ -331,7 +346,7 @@ To keep the characters of a password account when a server moves to Discord mode
 
 To remove an account for good, run `edge-http delete-account --account <name> --confirm <name>` (`<name>` is the login name, the Discord user id or the Discord username; `--confirm` repeats it). It removes the account's characters from every world with all they own (items, quests, homes, storage, company memberships, skins and titles), then the account with its logins, admin rank, store mounts, Marks of Fortune and character names. A company that loses its last member is removed too; a company that loses its governor gets its highest member as governor. The audit rows stay, and one new audit row records the removal. It cannot be undone, so make a database dump first. Run it while the account is not in the game, and start the `social` service again after it: `social` keeps the characters it read at its start.
 
-The launcher keeps a list of saved servers (the same on Windows and Linux). Type a domain and click Connect: once it connects, the server is saved under the server's own name. Click a saved server to connect to it. Each saved server keeps its own login, so a switch does not log you out of the other one. "Saved as" renames the selected server; Remove forgets it and its login. The list is in `settings.json` (Settings, "Saved in"); the one server of an older launcher's file becomes the first saved server.
+The launcher keeps a list of saved servers (the same on Windows and Linux). Type a domain and click Connect: once it connects, the server is saved under the server's own name. Click a saved server to connect to it. Each saved server keeps its own login, so a switch does not log you out of the other one. "Saved as" renames the selected server; Remove forgets it and its login. The list is in `settings.json` (Settings, "Saved in"); the one server of an older launcher's file becomes the first saved server. On Linux the logins are in `settings.json` too, a file that only its owner can read. On Windows each saved server's login is in the Windows Credential Manager instead: a generic credential of `blighted-launcher`, with the server's launcher address as its user name.
 
 `edge-http` logs every request that no route serves (`request for an unknown route`, with the session key masked). These lines show what the client asks for that the server does not answer yet.
 
@@ -466,7 +481,7 @@ Each play report has three more sections:
 
 Two activities check the landings: `--activities door-pass` passes the level's first teleport door and back, and `--activities unstuck` walks three legs and then asks for an unstuck.
 
-For many players on one PC (M5 load spec), do these steps. Give the gateway one `workers` per core that you can spare (the workers share `udp_listen`). Keep `udp_buffer_bytes` at 4 MiB (Linux caps it at `net.core.rmem_max`). Set `tick_threads` of each `sim` so that the sims together do not ask for more cores than the PC has.
+For many players on one PC (M5 load spec), do these steps. Give the gateway one `workers` per core that you can spare (the workers share `udp_listen` through `SO_REUSEPORT`, so on Windows `workers` must be 1). Keep `udp_buffer_bytes` at 4 MiB (Linux caps it at `net.core.rmem_max`). Set `tick_threads` of each `sim` so that the sims together do not ask for more cores than the PC has.
 
 The bots register their accounts on the first run. `edge-http` counts every registration per IP address against `auth.login_fail_limit`, so raise it for that run, for example `NW_EDGE_AUTH__LOGIN_FAIL_LIMIT=5000`. The gateway also counts new connections per IP address. Raise `limits.handshakes_per_ip_per_second`, for example `NW_GATEWAY_LIMITS__HANDSHAKES_PER_IP_PER_SECOND=200`. It also counts the open connections per IP address when `limits.max_connections_per_ip` is above 0: keep it at 0 (no limit) or above the number of bots, for example `NW_GATEWAY_LIMITS__MAX_CONNECTIONS_PER_IP=0`.
 
@@ -591,6 +606,9 @@ The live page (`/live`) shows the running servers. It has tiles for the sims, pl
    - `local-data/m3-test.env`: the `NW_SECRET_*` lines that the servers get.
    - `local-data/edge-http/edge.toml`: the edge-http config of the test world.
    - `local-data/world-director.toml`: the director config of the test world.
+4. Build the content the sims read (`just content` → `just bundle` → `just world` → `just design` → `just collision`; see "Content data"). A sim does not start without its level's bundle, world and collision files, and the script does not check for them. The open-world collision is the slow one: about 143 MB and roughly 12 minutes.
+
+In Git Bash on Windows the script starts one gateway worker, not 12 (more need `SO_REUSEPORT`).
 
 Logs go to `local-data/logs/live/`. `LIVE_STACK_SNAPSHOT_MS=0 just live 8` runs it with snapshots off, to compare tick times. `LIVE_STACK_TICK_THREADS` sets the `tick_threads` of each sim (default 4; 0 is every core). The exit test is in `docs/re/2026-09-06-admin-live-panel.md`.
 

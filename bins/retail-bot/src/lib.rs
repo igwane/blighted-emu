@@ -12,6 +12,8 @@
 pub mod census;
 pub mod judge;
 pub mod report;
+pub mod run;
 pub mod send;
 pub mod setup;
+pub mod tree;
 pub mod window;

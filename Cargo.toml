@@ -116,6 +116,7 @@ nw-sim-core = { path = "crates/nw-sim-core", version = "0.1.0" }
 nw-social = { path = "crates/nw-social", version = "0.1.0" }
 nw-world = { path = "crates/nw-world", version = "0.1.0" }
 rep-gateway = { path = "bins/rep-gateway", version = "0.1.0" }
+retail-bot = { path = "bins/retail-bot", version = "0.1.0" }
 sim = { path = "bins/sim", version = "0.1.0" }
 world-director = { path = "bins/world-director", version = "0.1.0" }
 
@@ -139,3 +140,21 @@ opt-level = 3
 # Heightmap tests encode and decode full 2048 x 2048 LZW images; unoptimised LZW is slow.
 [profile.dev.package.weezl]
 opt-level = 3
+
+# The sim tests' build (`scripts/sim-tests.sh`). The libraries at opt-level 2: the level and AI
+# data reads and the collision index build took most of the test time unoptimised. The sim crates
+# at 0: they are the ones a movement change rebuilds. Measured 2026-12-15 (rebuild after a change
+# to nw-sim-core, then the fast group): this profile 51 s + 54 s; opt-level 0 everywhere
+# 56 s + 172 s; 1 everywhere 117 s + 34 s; 2 everywhere 160 s + 36 s.
+[profile.sim-test]
+inherits = "test"
+opt-level = 2
+
+[profile.sim-test.package."*"]
+debug = false
+
+[profile.sim-test.package.sim]
+opt-level = 0
+
+[profile.sim-test.package.nw-sim-core]
+opt-level = 0

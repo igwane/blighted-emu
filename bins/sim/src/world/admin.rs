@@ -9,11 +9,12 @@ use std::sync::Arc;
 use crate::mobs::ring;
 use bevy_ecs::component::Component;
 use nw_bus::{AdminAction, AdminCommand, AdminReply, ConnectionRef, ITEM_INDEX_PREFIX, Point};
+use nw_content::starter::KitItem;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_world::records::VitalsSpawn;
 
 use super::attack::Vitals;
-use super::gear::{ANY_BAG_SLOT, EquipRefusal, ItemReason, unix_ns};
+use super::gear::{ANY_BAG_SLOT, EquipRefusal, Gear, ItemReason, unix_ns};
 use super::{Placement, Player, QuestRefusal, SimWorld};
 
 /// How far above a GM teleport's asked point a floor may be and still be the one it lands on
@@ -450,19 +451,24 @@ impl SimWorld {
         AdminReply::Done
     }
 
+    /// The kit item that a GM line names: by its item id, or by its client item index after
+    /// [`ITEM_INDEX_PREFIX`] (`#1234`).
+    fn named_item(&self, item: &str) -> Option<&KitItem> {
+        match item.strip_prefix(ITEM_INDEX_PREFIX) {
+            Some(index) => index
+                .parse()
+                .ok()
+                .and_then(|index| self.content.kits.item_at(index)),
+            None => self.content.kits.item(item),
+        }
+    }
+
     fn wear_item(&mut self, entity: u64, item: &str, slot_id: u32, gear_score: u32) -> AdminReply {
         let Some(target) = self.player_by_number(entity) else {
             return AdminReply::NotMine;
         };
         let content = Arc::clone(&self.content);
-        let found = match item.strip_prefix(ITEM_INDEX_PREFIX) {
-            Some(index) => index
-                .parse()
-                .ok()
-                .and_then(|index| content.kits.item_at(index)),
-            None => content.kits.item(item),
-        };
-        let Some(mut worn) = found.cloned() else {
+        let Some(mut worn) = self.named_item(item).cloned() else {
             return AdminReply::Failed {
                 reason: format!("no item {item}"),
             };
@@ -506,19 +512,35 @@ impl SimWorld {
         }
     }
 
+    /// `!take <item id>` removes every stack of the item, worn or in the bag. `!take #<item index>`
+    /// removes only the first bag stack of the item: a worn one and the other stacks stay.
     fn admin_take_item(&mut self, entity: u64, item_id: &str) -> AdminReply {
         let Some(target) = self.player_by_number(entity) else {
             return AdminReply::NotMine;
         };
         let time_ns = unix_ns(self.server_ms);
+        let one_bag_stack = item_id.starts_with(ITEM_INDEX_PREFIX);
+        let named = if one_bag_stack {
+            self.named_item(item_id).map(|item| item.item_id.clone())
+        } else {
+            Some(item_id.to_owned())
+        };
+        let Some(named) = named else {
+            return AdminReply::Failed {
+                reason: format!("no item {item_id}"),
+            };
+        };
         let taken = self
             .world
             .get_mut::<Player>(target)
             .is_some_and(|mut player| {
-                player
-                    .gear
-                    .as_mut()
-                    .is_some_and(|gear| gear.remove(item_id, time_ns, ItemReason::GmGive))
+                player.gear.as_mut().is_some_and(|gear| {
+                    if one_bag_stack {
+                        take_first_bag_stack(gear, &named)
+                    } else {
+                        gear.remove(&named, time_ns, ItemReason::GmGive)
+                    }
+                })
             });
         if taken {
             AdminReply::Done
@@ -623,6 +645,17 @@ impl SimWorld {
             AdminReply::Done
         }
     }
+}
+
+/// Takes the whole first bag stack of `item_id`; whether the bag held one.
+fn take_first_bag_stack(gear: &mut Gear, item_id: &str) -> bool {
+    let Some(bag_slot) = gear.bag_slot_of(item_id) else {
+        return false;
+    };
+    let quantity = gear
+        .bag_item(bag_slot)
+        .map_or(0, |(_, stack)| stack.quantity);
+    gear.take_from_slot(bag_slot, quantity, ItemReason::GmGive)
 }
 
 #[cfg(test)]
@@ -853,10 +886,9 @@ mod tests {
         };
         /// Over every floor at the landmark (the terrain there is 111.41 m).
         const HIGH_ABOVE_Z: f32 = 200.0;
-        let layout = nw_content::layout::repo_layout();
-        let (ground, _) =
-            nw_sim_core::player_level_ground(&layout, nw_world::dungeon_scripts::OPEN_WORLD_LEVEL)
-                .expect("the open world");
+        let (ground, _) = nw_sim_core::test_support::installed_player_ground(
+            nw_world::dungeon_scripts::OPEN_WORLD_LEVEL,
+        );
         let floor = ground
             .floor_at(PRYDWEN_LANDMARK.x, PRYDWEN_LANDMARK.y, HIGH_ABOVE_Z)
             .expect("a floor");
@@ -1015,7 +1047,6 @@ mod tests {
         use nw_content::perks::PerkTable;
 
         use crate::player_content::PlayerContent;
-        use crate::world::gear::Gear;
         use crate::world::gear::tests::{BACKSTORY, CHARACTER, SWORD, kits_with};
 
         const LONGSWORD: &str = "Infix_Enrage_1hLongsword";
@@ -1088,13 +1119,13 @@ mod tests {
     }
 
     #[test]
-    fn wear_puts_a_named_item_in_its_slot_and_take_off_puts_it_in_the_bag() {
+    fn wear_puts_a_named_item_in_its_slot_take_off_puts_it_in_the_bag_and_take_by_index_takes_one_bag_stack()
+     {
         use nw_content::item_rolls::{ItemRollRow, ItemRolls};
         use nw_content::perks::PerkTable;
         use nw_messages::paperdoll::slot;
 
         use crate::player_content::PlayerContent;
-        use crate::world::gear::Gear;
         use crate::world::gear::tests::{BACKSTORY, CHARACTER, SWORD, kits_with};
 
         const LONGSWORD: &str = "Infix_Enrage_1hLongsword";
@@ -1157,10 +1188,69 @@ mod tests {
             AdminReply::Done,
             "an empty slot stays empty"
         );
-        let player = world.world.get::<Player>(entity).expect("player");
-        let gear = player.gear.as_ref().expect("gear");
-        assert_eq!(gear.main_weapon(), None);
-        assert_eq!(gear.bag_count(LONGSWORD), 1);
+        {
+            let player = world.world.get::<Player>(entity).expect("player");
+            let gear = player.gear.as_ref().expect("gear");
+            assert_eq!(gear.main_weapon(), None);
+            assert_eq!(gear.bag_count(LONGSWORD), 1);
+        }
+        let take = |item: String| {
+            command(AdminAction::TakeItem {
+                entity: PLAYER,
+                item,
+            })
+        };
+        assert!(
+            matches!(
+                world.admin(&take(format!("#{}", u32::MAX)), NOW),
+                AdminReply::Failed { .. }
+            ),
+            "an index of no item takes nothing"
+        );
+        // A second and a third wear: the second one's sword goes into the bag, so the bag holds
+        // two stacks of the worn sword's id.
+        for _ in 0..2 {
+            assert_eq!(
+                world.admin(&wear(format!("#{index}"), slot::MAIN_HAND_OPTION_1), NOW),
+                AdminReply::Done
+            );
+        }
+        let held = |world: &SimWorld| {
+            let gear = world
+                .world
+                .get::<Player>(entity)
+                .and_then(|player| player.gear.as_ref())
+                .expect("gear");
+            (
+                gear.main_weapon().map(|(id, _)| id.to_owned()),
+                gear.bag_count(LONGSWORD),
+            )
+        };
+        assert_eq!(held(&world), (Some(LONGSWORD.to_owned()), 2));
+        for bag_left in [1, 0] {
+            assert_eq!(
+                world.admin(&take(format!("#{index}")), NOW),
+                AdminReply::Done
+            );
+            assert_eq!(
+                held(&world),
+                (Some(LONGSWORD.to_owned()), bag_left),
+                "one bag stack taken by its client index; the worn sword stays"
+            );
+        }
+        assert!(
+            matches!(
+                world.admin(&take(format!("#{index}")), NOW),
+                AdminReply::Failed { .. }
+            ),
+            "no bag stack left: the worn sword is never taken by index"
+        );
+        assert_eq!(held(&world), (Some(LONGSWORD.to_owned()), 0));
+        assert_eq!(
+            world.admin(&take(LONGSWORD.to_owned()), NOW),
+            AdminReply::Done
+        );
+        assert_eq!(held(&world), (None, 0), "taken by its id, the worn one too");
     }
 
     #[test]

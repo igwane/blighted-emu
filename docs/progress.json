@@ -10,6 +10,10 @@
             {
               "check": "Build, lint, tests, licence policy, Docker infrastructure.",
               "proof": "live"
+            },
+            {
+              "check": "The sim tests run in two groups, each test in its own process under a hard memory cap of 8 GB with no swap and a 15-minute limit: `just test-sim-fast` (2753 tests, 51 to 53 s with the walk map off or on, 6.0 GB at most) and `just test-sim-slow` (74 tests on the real level and the retail data, 117 and 121 s, 4.8 GB at most) (2026-12-15, measured). Before: one run of all sim tests took 518 to 4781 s, and one ran 5 h at 16 GB of memory and 25 GB of swap. Each test read the level files again (32 to 43 % of the time of the 10 slowest tests), the libraries those reads run were not optimised, and many such tests ran side by side. The tests now share one read of the level for each test program, and the tests' build optimises the libraries but not the sim crates. Three bugs put in on purpose (jump landing time, sprint speed, sprint 180 exit speed) each make the fast group fail. Open: a slower sharp key turn (84 to 70 m/s²) makes no sim test fail, in either group; no test holds that rate to live records.",
+              "proof": "tests"
             }
           ]
         },
@@ -186,8 +190,16 @@
               "proof": "tests"
             },
             {
-              "check": "The launcher makes the patched client copy itself before each play, with no Python (tests only, 2026-12-11): it applies the same exe changes as `scripts/patch-client.py` (the certificate bypass, exit to desktop, offline Steam ticket, typed chat and the Amazon account link changes, and the AWS proxy on Windows) from the official `NewWorld.exe`. It first checks the exe's SHA-256 against build 25810808 and refuses a client of another build with a clear message. On the real client its copy is byte for byte the copy that the Python tool makes. Not yet played live from a copy that the launcher made; the Lua pop-up patch is still done by the Python tool only.",
+              "check": "The launcher makes the patched client copy itself before each play, with no Python (tests only, 2026-12-11): it applies the same exe changes as `scripts/patch-client.py` (the certificate bypass, exit to desktop, offline Steam ticket, typed chat and the Amazon account link changes, and the AWS proxy on Windows) from the official `NewWorld.exe`. It first checks the exe's SHA-256 against build 25810808 and refuses a client of another build with a clear message. On the real client its copy is byte for byte the copy that the Python tool makes. Not yet played live from a copy that the launcher made.",
               "proof": "tests"
+            },
+            {
+              "check": "The launcher also makes the Lua pop-up patch of the client pak before each play, with no Python and no outside helper (live on Linux, 2026-12-16): it stubs the two Amazon account link functions of the landing screen script in a copy of `DataStrm-part3.pak`, reads the Oodle entry with the server's own decoder, and skips the work while both paks are unchanged. On the real client its copy is byte for byte the copy that `scripts/patch-client-lua.py` makes. Live: with the old copy deleted, Play made the copy again, the game started from it and no account link pop-up opened at character select.",
+              "proof": "live"
+            },
+            {
+              "check": "The launcher's Lua pop-up patch on Windows: the same code is built for Windows, but it has not run there.",
+              "proof": "none"
             },
             {
               "check": "On Windows the launcher keeps each saved server's login token in the Windows Credential Manager, not in its settings file (code, 2026-12-11): the settings code that moves the tokens to a separate store, and the move of an older file's token, have tests on Linux; the Windows store itself has not run.",
@@ -548,6 +560,10 @@
             {
               "check": "A full save over a log out and over a stack restart (2026-11-23, bots): level, experience, coins, faction, inn, the running quest step, attributes, weapon points, masteries, standing, worn gear, storage and the bag come back the same.",
               "proof": "bots"
+            },
+            {
+              "check": "A save while an ability cooldown with no end runs (a Power Shot load) stores it and loads it back with no end (2026-12-17, tests). Bug (live 2026-12-17): its end did not fit the database column, so the whole progression save failed while the load ran.",
+              "proof": "tests"
             }
           ]
         },
@@ -657,6 +673,10 @@
             },
             {
               "check": "The play log (2026-12-11): each sim also writes what players do (logins and leaves, quest steps, interactions, attacks and abilities, deaths, refused moves and each player's place at every save) to one small file a day, kept 30 days, so that faults of players who sent no report can be found. Tests only until the game VM writes it.",
+              "proof": "tests"
+            },
+            {
+              "check": "The play log writes one line per interaction press (2026-12-17, tests): before, a held interaction wrote one line for every input the client sent while it was held, so the game VM's play logs filled with the same line.",
               "proof": "tests"
             },
             {
@@ -1057,6 +1077,22 @@
               "proof": "tests"
             },
             {
+              "check": "A running jump onto a higher floor (a rail top) lands with the sprint landing of its keys at the client jump's `AllowLand` (500 ms), straight and diagonal, and runs on, with keyboard and controller (2026-12-14, tests). Bug: the server's `Jump` row opens the diagonal landing only at 933 ms, so it held the jump to 800 ms, its body stood still on the rail, and the client was taken back into the jump 5 times (live 2026-12-14, keys and mouse, a jump over a stair railing). The sprint landings' clips have no root that moves, and the server stood the body in them; in 1,183 retail key ledgers the body ran on through them (679 `Land_SprintV2` starts at 5.25 m/s, slowest 4.26; 48 diagonal starts slowest 3.80).",
+              "proof": "tests"
+            },
+            {
+              "check": "A replay of the live rail jump (2026-12-14, a jump over a stair railing; 47 records of the client's keys, view and camera) lands with the sprint landing by the record the client landed and never goes back into the jump, with retail's correction limits (2026-12-15, tests). The test fails on the build before the fix (the body stood still on the rail in the jump and landed 9 records after the client, with no sprint landing) and passes on the fix.",
+              "proof": "tests"
+            },
+            {
+              "check": "Open (live 2026-12-14): falling off a rail edge, the client touches the edge and plays `Land_Soft` (it brakes), then falls again; the server never touches the edge and falls at full speed. The gap grows to 0.8 m in the air and snaps back at the landing roll (up to 1.0 m). Retail does the same touch at edges (79 of 979 `Land_Soft` starts from a fall). Why the server's body misses the edge is **Unknown** (the client's capsule and edge rule).",
+              "proof": "none"
+            },
+            {
+              "check": "Open (live 2026-12-14, fast left-right strafes): most sprint 180 turns stay within 0.2 to 0.3 m. Two did not: the server did not start a 180 turn from `Sprint_Start` (its move way was 300 degrees from facing, the turn needs 270 plus or minus 22.5; why the client started it is **Unknown**) and took the client back (1.1 m); and once the server body stopped dead in a 180 turn where the client ran on (0.7 m), with no level wall there (what stopped it is **Unknown**: other bodies are not logged).",
+              "proof": "none"
+            },
+            {
               "check": "Open (live 2026-12-14): a running jump landing still rubber bands, and the camera makes a short jerk. The jump's landing now lasts 4 records, as on retail, and the server sends no place correction at the landing. The body's old landing clip (fixed 2026-12-14, above) slowed the server body right at the landing and can be the cause; not checked live yet. Other lead: the server still runs the `Jump` row's gravity and motion in the air, where the client runs `JumpV2`'s.",
               "proof": "none"
             },
@@ -1409,6 +1445,10 @@
               "proof": "tests"
             },
             {
+              "check": "The upper-body slot's rest starts again when the body starts an attack, a dodge, an ability, an emote or a gather, and keeps its start through runs, sprints, stops and idle, as retail (2026-12-16, retail bot; a retail count of every own state, 97 to 99.9 % for each of these). Hatchet window: missing 39-42 -> 22-23; sword: 55-57 -> 31-36.",
+              "proof": "bots"
+            },
+            {
               "check": "A mantle climbs in the time of the clip that the action lists play (`Mantle_Low` or `Mantle_High`), not by the body's own height rule (2026-12-08, tests with keyboard and controller). Live 2026-12-08: the client and the action lists climbed a 2.37 m town wall with the low clip, the body in the high clip's time.",
               "proof": "tests"
             },
@@ -1601,8 +1641,12 @@
               "proof": "none"
             },
             {
-              "check": "Open: after a sprint stop the server starts the sprint U-turn in the key's own record; retail never starts it in the stop's first 100 to 133 ms (0 of 79 retail side turns). The brake itself matches the client. The client's rule is not proven yet; a client trace is ready for the next live test.",
-              "proof": "none"
+              "check": "After a short sprint stop, a side U-turn waits for the stop: the sprint 180 starts in the record after the stop's `PreventNav` time (100 to 133 ms) has passed with a move key held, and the body slides from that record (2026-12-16, tests and the retail bot). This is our rule, measured on a retail run: it fits 100 of 101 retail side turns; the client's own code for it is Unknown. On the retail bot's movement block the missing starts fell from 42 to 45 to 37 to 38, and the extra starts from 23 to 24 to 17. Not played live yet.",
+              "proof": "tests"
+            },
+            {
+              "check": "A sprint stop with a move key held brakes at the client's ground deceleration (20 m/s²), with every weapon, as retail's stops do (18 to 20 m/s²) (2026-12-16, tests). Before, it braked at the key entry's 40 (12 for melee), so the body stopped near zero and the U-turn could not start. Not played live yet.",
+              "proof": "tests"
             },
             {
               "check": "A sheathe of a one-handed weapon with a shield plays the shield sheathe animation that the client plays (2026-12-12, tests with keyboard and controller, standing and moving). Before, the server played the plain sheathe over the client's, so the player saw no sheathe (live 2026-12-11 and 2026-12-12).",
@@ -1657,6 +1701,10 @@
               "proof": "tests"
             },
             {
+              "check": "The sim's debug log names each change of the capsule sizes that fit where a player stands, with its place (2026-12-17, test). The inventory and storage (`Inventory_UI`, `ResizeType` `Default`) and a gather (`Gather`, `Crouch`) start only where their capsule fits. A Discord report (16 Dec, a self-hosted server on d762cdde): the inventory and storage closed at once and no gather started, on flat ground too, while moving worked; the same build works on the PC. The cause on that server needs its debug log.",
+              "proof": "tests"
+            },
+            {
               "check": "A move the server refuses while the body is in the air keeps the fall going from the kept place at its speed, with keyboard and controller (before, the body stood and the client took the fall and the landing over in each record).",
               "proof": "tests"
             },
@@ -1678,6 +1726,106 @@
             },
             {
               "check": "The same capsule slide along fences, posts and crates (2026-12-14, tests and the replay of 12 retail captures). Not yet checked live.",
+              "proof": "tests"
+            },
+            {
+              "check": "A turn of the move keys brings the run to the new way in 0.085 s, as on retail: the turn's rate is the velocity change it needs over that time, set when the keys change and kept to the turn's end (2026-12-15, tests). Before: 42 m/s² under a right angle and 84 past it, chosen again each record, so a sharp turn fell to the slow rate halfway. In 8,871 retail key turns of 30 to 99 degrees the new rule fits 8.7 degrees root mean square (the old one 9.9); on the test's 11 retail turns 10.3 against 16.6. Camera and stick turns keep 42 and 84 m/s².",
+              "proof": "tests"
+            },
+            {
+              "check": "Open: after a diagonal sprint (forward and a side key) and a stop, a press of the other side key plays the side U-turn on retail; ours plays the sprint start (retail run `rapid-movement-and-weapons`, 2026-12-16).",
+              "proof": "none"
+            },
+            {
+              "check": "A moving jump whose wind-up runs over an edge (a porch, a step) stays the jump to its landing, as on retail (0 of 39 retail jumps turned into a fall).",
+              "proof": "tests"
+            },
+            {
+              "check": "A jump up onto a porch: the server flies on where the client's body stops at the porch side, and the client snaps back at the landing; the side test in the air is not fixed yet.",
+              "proof": "none"
+            },
+            {
+              "check": "Open (live 2026-12-17, the owner's report): a climb onto a town water fountain looks wrong on our server: the climb animation and the way the body goes up do not match retail. The cause (level collision, ground heights or the climb rule) is **Unknown**. A retail capture of the same climb with a client trace is to come; no fix is made before it.",
+              "proof": "none"
+            },
+            {
+              "check": "A roll with the aim held (bow, musket) hands over to the aim walk when the roll's attack-cancel mark is reached, as on retail (2026-12-17, tests): retail rolled 6 or 7 records (22 of 22), the body stood still in the first aim record and then sped up (16 of 16). Bug: ours rolled 9 records and slid on from 7 m/s, so the client was pulled ahead, sprinted out of its aim and was taken over each record.",
+              "proof": "tests"
+            },
+            {
+              "check": "The aim walk of a ranged weapon speeds up at 12 m/s², slows from a sprint at 35 m/s² and stops at once, as on retail (2026-12-17, tests; retail traces: 58 of 58 starts, 7 of 7 aims from a sprint, 39 of 41 stops). Bug: ours sped up and slowed at 25 m/s² and took two records to stop.",
+              "proof": "tests"
+            },
+            {
+              "check": "The aimed walk keeps its clip when its start hands over to the walk on (bow, musket), as on retail (2026-12-17, tests): in a capture of the same moves on both servers, the retail server sent no new start of the aimed walk clip; ours sent one about every 0.7 s (14 in 110 s), and each one restarted the client's clip and its sound.",
+              "proof": "tests"
+            },
+            {
+              "check": "A forward jump while the bow or the musket aims lands with the strafe landing (`Land_Strafe`), held 3 or 4 records, then walks aimed, as on retail (2026-12-17, tests): retail played it after 73 of 73 such jumps and the sprint landing after none; ours sent the sprint landing and the client was taken over at each aimed landing.",
+              "proof": "tests"
+            },
+            {
+              "check": "A jump in the reload after an aimed shot (bow, musket), with the aim still held, plays the strafe jump, as on retail (2026-12-17, tests; retail 6 of 6). A hip aim jump stays the plain jump (retail 2 of 2).",
+              "proof": "tests"
+            },
+            {
+              "check": "Open: after an aimed landing, retail starts the aim walk from a stand (0 m/s, then it speeds up); ours walks on at the aim speed. The gap is small (under 0.3 m in the measured landings) and is not fixed yet.",
+              "proof": "none"
+            },
+            {
+              "check": "A bow hip shot while moving walks at the hip shot speed of the game data (2.25 m/s), as on retail (2026-12-17, tests; retail median 2.24 m/s in 618 records). Bug: ours ran on at 5.5 m/s, so the client was pulled back after each hip shot and the shot looked doubled.",
+              "proof": "tests"
+            },
+            {
+              "check": "An aimed walk of the bow or the musket stops straight into the aimed idle, as on retail (2026-12-17, tests; retail 44 of 44 stops, no stop clip). Bug: ours played the aimed stop clip for some records, and the client was taken over at each aimed stop.",
+              "proof": "tests"
+            },
+            {
+              "check": "An aim press with the musket put away in a sprint start draws it and plays the two-hand ranged sprint start under the gun's raise, as the client does (live trace 2026-12-17, tests). Bug: ours kept the plain sprint start, and the client lost its aim and raised the gun again in each record.",
+              "proof": "tests"
+            },
+            {
+              "check": "Open: the musket hip aim pose starts 2 records after the hip shot on retail (15 of 15) and 1 record after it on ours; the bow is 1 record on both. The cause is **Unknown**; no fix is made without proof.",
+              "proof": "none"
+            },
+            {
+              "check": "Open: in a live test (2026-12-17) the client ended its own musket Sticky Bomb throw after 6 records; retail throws last 29 to 40 records and ours plays the full throw. The cause is **Unknown**.",
+              "proof": "none"
+            },
+            {
+              "check": "A bow hip shot in the first records of a sprint start keeps the run stop clip when the move key is let go, as on retail (2026-12-17, tests with keyboard and controller; retail 279 stops, no stop changed its clip). Bug: the sprint tag that the sprint start had cleared came back when the run tag cleared, the stop changed to the sprint stop clip, and the client was taken over in each record of the hip shot (the spam fire look).",
+              "proof": "tests"
+            },
+            {
+              "check": "A musket stop right after a dodge in the reload plays the sprint stop clip to its end, as on retail (2026-12-17, tests with keyboard and controller; retail guard: the musket window went from 76 to 38 records unlike retail). Bug: the server read the reload's short sprint delay as a ban on the sprint, so the stop played the run clip and then stood still while the client still stopped. The sprint is now banned only while the aim pose plays or while an attack, shot or cast is before its free mark (retail: 12,434 sprint records, none beside these but their first record).",
+              "proof": "tests"
+            },
+            {
+              "check": "Open: a bow hip shot given way to a sprint with the forward key held ends 1 record later than on retail (retail trace 2026-12-16 d, record 2841). The cause is **Unknown**.",
+              "proof": "none"
+            },
+            {
+              "check": "Open: a jump pressed early in an aimed bow shot. The client jumped 5 records after the press, after the shot's no-jump mark ended; ours drops the press and starts no jump. How the client keeps the press is **Unknown**; no fix is made without proof.",
+              "proof": "none"
+            },
+            {
+              "check": "Open: in Rain of Arrows the client ends its aim pose after 16 records (where the clip's aim mark ends) and ours keeps it to the end of the shot, so the client is taken over for 26 records. What clears the heavy aim tag in the client is **Unknown**.",
+              "proof": "none"
+            },
+            {
+              "check": "A jump pressed while the game's jump action does not start (out of stamina: the jump list's `IfCanDodge` holds the press) does not lift the server body, with keyboard and controller (2026-12-17, tests). Bug, live 2026-12-18 UTC: a jump pressed in an exhausted sprint up some steps did nothing on the client, but the server body jumped on the key alone, flew up to 0.46 m higher and landed two records late, and the client was pulled back at the landing.",
+              "proof": "tests"
+            },
+            {
+              "check": "A moving jump falls from its top at the pull of a fall from an edge (9.8 m/s²), not at the rise's pull, with keyboard and controller (2026-12-17, tests). Retail moving jumps fell from their top at a median 9.71 m/s² (170 jumps of the retail own ledgers). Bug, live 2026-12-18 UTC: after a running jump off a ledge the server body landed a record before the client and pulled it into the landing roll in the air.",
+              "proof": "tests"
+            },
+            {
+              "check": "A delayed tag change of an action counts its delay from the start of the record the action came on in, as the client does (2026-12-17, tests). Bug, live 2026-12-18 UTC: the musket's Sticky Bomb throw changed its aim tag a record after the client and the client was pulled out of its throw.",
+              "proof": "tests"
+            },
+            {
+              "check": "A dodge roll with no move key or stick held ends at its `CanTransition` mark (500 ms on standing rolls) and the body stands, with keyboard and controller (2026-12-18, tests). Retail: 16,655 of 21,552 rolls of 1,252 retail ledgers ended at 15 records. Bug, live 2026-12-18 UTC: the server played the full roll clip and the client was pulled back into the roll. With a move held the roll still goes straight to `Sprint` or `Nav`, as retail. Why the client ends a roll there is Unknown.",
               "proof": "tests"
             }
           ]
@@ -2300,6 +2448,14 @@
             {
               "check": "a worn shield rates with the armor",
               "proof": "tests"
+            },
+            {
+              "check": "A block key bound apart from aim blocks (2026-12-15, tests only). The client sends block (`block_depressed`, input 466) and aim (`aim_draw`, input 126) as two inputs, on one key by default. The server read input 126 as the block, so a player who rebound block and not aim could not block. Now the block reads input 466, a bow's or gun's aim reads input 126, and the block or aim walk pace reads the key of the weapon in hand. No retail capture has the two keys apart (none of 16 million input records of 1,225 ledgers), so the rule rests on the client's key binds. Controller not tested.",
+              "proof": "tests"
+            },
+            {
+              "check": "With block bound apart from aim, only the weapon's own key draws a sheathed weapon (2026-12-16, tests with keyboard and controller). A live test found that the aim key alone drew a sheathed sword and shield in an odd pose, and the next block played the wrong animation. The server drew the weapon with no block action, so the hand had no weapon stance. Now a melee weapon draws only by the block key, and a bow or gun only by the aim key. Not played live again yet.",
+              "proof": "tests"
             }
           ]
         },
@@ -2712,6 +2868,10 @@
               "proof": "none"
             },
             {
+              "check": "A bow click inside a bow hip shot no longer starts the shot again, and the hip aim on the upper body plays on (2026-12-16, retail bot). An action tests its own animation when it asks to start again, as the client does; the bow hip shot only starts when its own animation is not playing. Retail bot on the owner's own bow hip spam: extra animation starts 135 to 19; movement, bow aim, sword and musket windows as before.",
+              "proof": "bots"
+            },
+            {
               "check": "The void gauntlet's and the ice gauntlet's basic attacks cast their own shots from the game data, a tap casts its light once and a held key casts the heavy that plays (2026-12-11, tests).",
               "proof": "tests"
             },
@@ -2746,6 +2906,42 @@
             {
               "check": "A cooldown entry with a `Conditional` case runs only while its named condition holds, and the `Default` beside it only while none holds (2026-12-13, tests only): the Mortar Shot starts its cooldown as its mode ends only after a fired mortar, as the action list says. A cooldown that waits for a clip marker starts in the record that reaches the marker, with the cast under the same branch: Rain of Arrows starts its cooldown with its rain cast, not at the start of the shot.",
               "proof": "tests"
+            },
+            {
+              "check": "The retail bot (`bins/retail-bot`) is the one retail judge (2026-12-15, tests): it plays a retail window's own client messages to a running server and judges each own state against retail's state of the same number. It now also reports the layer starts that one side makes and the other does not (two numbers of slack), the start stamps of ours that do not name the state that sends them, and the differences of each field. A test judge inside the sim was removed. Since 2026-12-16 it also judges a recording that began after the login (it sends its own time sync request, and a layer or map the recording never holds is a note), and a long recording gives each clean part between refused messages. The bow and musket snap-back stays open.",
+              "proof": "tests"
+            },
+            {
+              "check": "The retail bot replays the weapon tree picks of a recording (assign a point, apply, map an ability, reset a tree), and with no mastery state in the recording it gives every weapon the top rank so the picks have points. It also takes off every gear slot the recording never sent (2026-12-16, retail bot): the hatchet now aims and throws, and rolls fast, as retail.",
+              "proof": "bots"
+            },
+            {
+              "check": "Each light attack of the void blade hits the mob in front, on keys and on a game pad (2026-12-17, tests). The heavy attack hits the mob too, on keys and on a game pad (2026-12-17, test). Before, only the first light attack hit: the server dropped the melee hits of action-list fragments that are not ability steps, and the void gauntlet has no melee row. Retail never swings a bow's or a gun's butt: `Bow_Gunbutt` needs `Not True`, `Firearm_Gunbutt` only plays with no ammo while `javelin.enable-ammoless-weapons` is on, and 0 of 1,252 retail ledgers started its sequences (2502, 3522, 4984). Not played live yet.",
+              "proof": "tests"
+            },
+            {
+              "check": "Bow hip shots: the server times the upper and aim layers from their own start record, as the client does, so a take-over in a shot no longer makes the next shot replay its sound and clip (the hip spam, live 2026-12-17).",
+              "proof": "tests"
+            },
+            {
+              "check": "Bow aim from a run or a sprint plays the bow aim and the aimed strafe at once: an `Aim` tag case with a delay under 100 ms goes on in its record (`Bow_ReadyWeapon`, 70 ms).",
+              "proof": "tests"
+            },
+            {
+              "check": "Musket and bow aim layer: a running aim keeps its tagged sequence and never falls back to the plain `Aim` (the musket hip shot's second shot look, live 2026-12-17).",
+              "proof": "tests"
+            },
+            {
+              "check": "Bow aim let go with forward held: the sprint starts again within 3 records, as on retail (the sprint waits only while the aim still aims down the sights).",
+              "proof": "tests"
+            },
+            {
+              "check": "A jump while the bow or the musket aims plays the strafe jump (`Jump_Strafe`), as the client does; a jump with no aim plays `JumpV2`.",
+              "proof": "tests"
+            },
+            {
+              "check": "Bow Rain of Arrows (R) and Poison Shot (F): the ability's aim tag holds to the fragment end on ours and ends near 533 to 567 ms on the client and retail, and the rain shot starts 1 record after the click on ours and about 4 to 5 records on retail; the client rule is not known yet.",
+              "proof": "none"
             }
           ]
         },
@@ -3679,15 +3875,11 @@
         },
         {
           "name": "Tutorial skip and class gear",
-          "proof": "tests",
+          "proof": "live",
           "checks": [
             {
-              "check": "Skip completes Soul Survivor, gives class bag.",
-              "proof": "tests"
-            },
-            {
-              "check": "Live check.",
-              "proof": "none"
+              "check": "Skip completes Soul Survivor and gives the class bag: the owner skipped the tutorial live several times and got the class gear and the beach quest (2026-12-15: every saved character with Soul Survivor done has no tutorial sword left).",
+              "proof": "live"
             }
           ]
         }
@@ -4191,6 +4383,18 @@
             {
               "check": "The Syndicate join chain runs to the faction pick (2026-12-13, tests on the retail data). Bug: the wolf lure of Fickle Fusions, Fanged Folly showed as another quest's object (a Marauders powder barrel, only on that quest), so no Syndicate player could use it and the alpha never came. Its card carried the variation row of the older client build the capture came from (673); the current build's row is 675. Now each start object's card names the row of its slice's own variant in the current build's table (14 quest objects had a wrong row, all off by 2). Tests: the lure stands with row 675, its gather brings three wolf waves and the alpha, and the alpha's death ends the step; the azoth water, both wells and three water barrels end their steps by real gathers; the six quests of the chain walk to their end. No step of the chain is a fishing step. Needs the regenerated dungeon-scripts.json on the server. Not seen live.",
               "proof": "tests"
+            },
+            {
+              "check": "A talk with an NPC counts for each NPC that shares its talk name (2026-12-15, live log). Bug: after the alpha, talking to Aventus at the Syndicate enclave did nothing. The client names an NPC by its GenericName (@9807_Aventus), which both Aventus records share; the step waits for the record id 9807_Aventus_01. The sim compared the two and never matched. 388 talk steps of the data had the same gap (NPC_04291 against @NPC_04291_name and more). The quest walk now talks by the name the client sends. Unit test written; builds and lints clean, test suites not run. Not seen live.",
+              "proof": "tests"
+            },
+            {
+              "check": "A quest step that hands the player a carried item (`TaskGiveAndTakeItem`) gives it at the step's start, also when its row has a chest drop chance, and takes it back when the quest ends (2026-12-17, tests). Bug (live 2026-12-16): Woes of the Wise (`FactionIntro_Syndicate_Vector`) showed no task and could not go on, because the server waited for the note to drop from a chest; one player got it only by chance from a chest the next day. The Idle Squire (`C91_FQ_03_Vector`) stalled the same way. In 21 retail captures of such steps the step was done in the same update as its start, with no chest opened. A saved quest that waits on such a step gets its item at the next login. Not seen live.",
+              "proof": "tests"
+            },
+            {
+              "check": "Brightwood's Yonas retreat encounter ends when its 10 wave mobs die and sends `99B_MSQ_05_YonasRetreat_WaveComplete` (2026-12-17, test on the real script). A player who comes into a running encounter's volume now gets its participant tracker's added event (`99B_MSQ_05_YonasRetreatProx_Added`) once (2026-12-17, tests). Bug (Discord): `99B_MSQ_05_findingfort` stayed at its step after the waves, because its step before the success event waits for that added event and the server never sent it. Retail (`99b_msq_05_findingfort` 127.894 s): the step ended as the player came 29.9 m from the root; the detection sphere is 30 m. Needs a `dungeon-scripts` content rebuild. Not played live yet.",
+              "proof": "tests"
             }
           ]
         },
@@ -4301,6 +4505,10 @@
             {
               "check": "Higher ranks and their rewards.",
               "proof": "none"
+            },
+            {
+              "check": "Standing bonuses as the game data sets them (tests only, 2026-12-15): each bonus takes points up to its `MaxLevel` (97 to 102) and the pool up to 300; a save above 14 points now loads unchanged (it was cut to 14). Each point picks from the bonus row of the next unclaimed standing level (`Territory_Standing` `AvailableProgressionPoint1` to `4`), as a retail capture shows; other picks are refused.",
+              "proof": "tests"
             }
           ]
         },
@@ -4476,7 +4684,7 @@
               "proof": "tests"
             },
             {
-              "check": "Single swing gathers (tests only, 2026-11-12): Strength 300 (\"25% chance to mine an ore with a single swing\") and Constitution 300 (the same for trees) end a tool gather at the next gather step. Inferred: the client times the swing (every mining and logging node has `WaitForImpact`).",
+              "check": "Single swing gathers (tests only, 2026-11-12): Strength 300 (\"25% chance to mine an ore with a single swing\") and Constitution 300 (the same for trees) end a tool gather at the next gather step. A tool gather whose gatherable waits for its impact (`WaitForImpact`) now ends at the first `GatherMomentOfImpact` of the swing at or after its work time, as retail (2026-12-17, tests on the real mining runner: impacts about 1,749 ms apart). Bug (Discord): an iron pickaxe swing stuttered, its animation and sound cut short, because the server ended the gather at its work time in the middle of a swing.",
               "proof": "tests"
             },
             {
@@ -4566,6 +4774,10 @@
             {
               "check": "A spawn's next corpse can be skinned again after an earlier corpse of it was skinned, and it stays its full time (2026-12-11, tests): the skinned mark of the old corpse no longer counts.",
               "proof": "tests"
+            },
+            {
+              "check": "Not done: a tree chop starts with the crouched ground gather pose and only then turns into the chop (seen live 2026-12-16; the chop itself ends and gives wood). Retail goes straight into the chop. Inferred cause, not checked: the first step of the gather plays the plain gather before the tool's tag of the gatherable is set. Needs a retail tree chop capture to compare.",
+              "proof": "none"
             }
           ]
         },
@@ -4890,6 +5102,10 @@
             {
               "check": "A sell order by one bot and its purchase by another (2026-11-23).",
               "proof": "bots"
+            },
+            {
+              "check": "Every retail trading post stands 3 to 86 m from its settlement's capital, inside the 100 m reach, so its orders name that settlement (2026-12-17, test on the real level). Retail players opened the Windsward trading post 21 to 32 m from its capital, and the Brightwood one 28.9 m from it. A player's server answered orders with `InvalidOutpost` (Discord): the open is refused when the server's body is more than 100 m from every capital. The refusal now logs the body's place and the closest settlement (2026-12-17); the cause on that server needs that log.",
+              "proof": "tests"
             }
           ]
         }
@@ -5104,6 +5320,14 @@
             },
             {
               "check": "A mounted dash drains no stamina in the air (2026-12-12): it drains again on landing, as retail. Before, a jump or a fall during a dash drained it.",
+              "proof": "tests"
+            },
+            {
+              "check": "Each sim world keeps its own lead of the own state number (retail 0, our client 128), where one value was shared by every world in the program (2026-12-15, tests). A test world that loaded a config set the lead of all others, so the mount test of a rider handed over mid ride failed in some runs by exactly 128. 50 of 50 runs of all mount tests passed, with the walk map off and on.",
+              "proof": "tests"
+            },
+            {
+              "check": "A dismount does not end a quick course, and a course starts only within 180 m of its Start node (2026-12-17, tests). Bug (live 2026-12-17, Dogma Tour): a mob knocked the rider off the mount mid course; the server ended the course and started it again at the next mount, 1,180 m past the Start, so the finish did nothing. In two retail rides the rider got off mid course, mounted again and still finished; in 72 retail course starts the course went active at most 171 m before the Start hit. Only the course's time ends it now, and hits count while the player rides. Whether retail counts a hit on foot is Unknown. Not seen live.",
               "proof": "tests"
             }
           ]
@@ -5585,7 +5809,11 @@
               "proof": "none"
             },
             {
-              "check": "A trial or expedition entry answers its client within 124 ms (2026-12-12, tests): when the director has not granted the instance by then (a cold instance sim), the client gets the activation `Success` and the queued state at once, its 946 waits, and the grant takes the player in; a later refusal reaches the client. Retail answered every 5037 in 39 to 124 ms and then took up to 15.1 s to move the player after the 946 with no cancel. Before, ours waited 5.7 s for a free instance sim (2026-12-08) and the client cancelled its entry. Open: the client's own time limit for the answer is Unknown, and a live try is open.",
+              "check": "A trial or expedition entry answers its client within 124 ms (2026-12-12, tests): when the director has not granted the instance by then (a cold instance sim), the client gets the activation `Success` at once, its 946 waits, and the grant takes the player in; a later refusal reaches the client. Retail answered every 5037 in 39 to 124 ms and then took up to 15.1 s to move the player after the 946 with no cancel. Before, ours waited 5.7 s for a free instance sim (2026-12-08) and the client cancelled its entry. Open: the client's own time limit for the answer is Unknown, and a live try is open.",
+              "proof": "tests"
+            },
+            {
+              "check": "An early activation `Success` goes with the queued state of its trial (state 3, the activation time and the game mode), and the grant keeps that time (2026-12-17, tests). Bug (Discord, Lost Legacy): the client got the early `Success` with no queued state, cancelled, and sent no 946. Retail sent the queued state 7 to 61 ms after each of 84 `Success` answers in 78 ledgers, and the 946 came 0.89 to 6.65 s after the `Success`. Not played live yet.",
               "proof": "tests"
             },
             {
@@ -5607,6 +5835,10 @@
             {
               "check": "A match waits while its instance sim starts and is cancelled only when that wait ends, so the queue no longer makes a new match each second (2026-12-13, tests only). Catacomb mob waypoints stay offsets from their spawn place, turned with the tile: before, they stood 590 to 1000 m away and the mobs reset their leash.",
               "proof": "tests"
+            },
+            {
+              "check": "Not done (game VM 2026-12-14 and 2026-12-15): at the solo arena door of the `QuestGawain` quest the server opened the instance, but the player never went in: the client sent no request to go into the instance after the answer. The cause is Unknown; a client trace at that door is needed.",
+              "proof": "none"
             }
           ]
         },
@@ -6675,7 +6907,11 @@
     }
   ],
   "nextSteps": [
-    "**Live test of the jump landing speed fix (2026-12-14):** run, jump and land on keys and on a game pad, on open ground and on a road, then run around as usual. The body should keep its sprint speed after the landing, with no rubber band and no camera jerk. It is on the PC and the VM.",
+    "**Live test of the roll end (2026-12-18, PC and VM):** with any weapon, dodge with no move key or stick held: the body should stand at the end of the roll, with no snap. Dodge while you hold forward: the sprint should start with no snap. On keys and on a game pad.",
+    "**Live test of the jump and throw fixes (2026-12-17, PC only):** run out of stamina in a sprint, then press jump up and down some steps while you hold forward: the body should not jump and should not snap back when you land. Run and jump off a ledge or a flight of stairs while you hold forward: no snap at the landing. With the musket, throw the Sticky Bomb: the throw should play to its end. On keys and on a game pad.",
+    "**Live test of the aimed walk, aimed jump and reload jump fixes (2026-12-17, PC only):** with the bow and the musket, aim and walk for a few seconds, jump while aimed, and jump right after an aimed shot while the reload plays; on keys and on a game pad. The aimed walk should not restart (no clip or sound repeat), the landing should not snap, and the jump in the reload should not snap.",
+    "**Bow hip fire and musket hip fire (open, 2026-12-15):** the bow can still look like rapid fire on hip shots, and the musket crosshair and reload circle twitch. The changes of 2026-12-15 were undone (4d3be2a4): they came from retail data, not from the client's own rules, and the live test still showed both faults. A next fix starts from the client's real behavior (client trace or the client's C text), and holds for that weapon's own actions only. The retail bot (`bins/retail-bot`) is the judge for each fix.",
+    "**Live test of the jump landing speed fix (2026-12-14):** run, jump and land on keys and on a game pad, on open ground and on a road, then run around as usual. The body should keep its sprint speed after the landing, with no rubber band and no camera jerk. It is on the PC and the VM. Since 2026-12-15 also on both: run up stairs and jump onto or over the railing, straight and with forward and a side key; no stop on the rail and no pull back into the jump.",
     "**Live test of the pad stick fixes (2026-12-14):** with a game pad, reverse, sweep and flick the stick at a sprint and hold a half tilt; with keys, run, stop and turn as usual. No snap back is expected. Open from the same work: a block held through a weapon swap (the server drops the block at the swap; a red test is ready) and the faster speed gain of retail's sprint turn.",
     "**Live test of the 2026-12-14 batch:** sheathe and unsheathe a flail with a shield (keys and pad, standing and moving), and walk and run along fences, posts, crates and stairs. A run along a railing passed live on 2026-12-14.",
     "**Territory areas (tests only):** the area table is written and the PC and the VM sims load it (1197 shapes). Next, log in inside an area and kill a quest mob there (it counts with no entry call), walk up to an undiscovered shrine (discovered at its radius, charted in its polygon) and let a bot do an area-bound kill quest.",
@@ -6808,9 +7044,22 @@
     "**Anti-cheat, next steps.**\n\n- Deploy order: global migration 0011 and world migrations 0050 to 0052, then the sims, director and social service, then the admin site, then its `[staff]` config section.\n- Live check: use a teleporter, check in at an inn, open town storage and move items, respawn at a shrine, and fight as normal; each must still work.\n- Send a player report from the game client and look at it on the admin site staff page.\n- Test the flag score with bots on a bad connection.",
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees.",
     "**Jump pad content and live check:** run `content-tool effect-areas` to add the pad areas to the content, then jump on a high and a long pad with keyboard and controller and compare the flight with the client.",
-    "**Live test fixes 2026-12-12, content and live check:** run `content-tool random-encounters`, `creature-animations`, `seasonal-spawns` and `effect-areas`; then check an open inventory while running, an admin teleport to a shore town, a blunderbuss tap with a sword on the back bar, salvage of a rolled drop, and a new company crest."
+    "**Live test fixes 2026-12-12, content and live check:** run `content-tool random-encounters`, `creature-animations`, `seasonal-spawns` and `effect-areas`; then check an open inventory while running, an admin teleport to a shore town, a blunderbuss tap with a sword on the back bar, salvage of a rolled drop, and a new company crest.",
+    "**Fountain climb (open, 2026-12-17):** a climb onto a town water fountain looks wrong on our server. Record the same climb on retail with the capture app and a client trace, then on our server, and compare the two before any fix."
   ],
   "done": [
+    "**Jump on the key alone, fall from a jump's top, delayed tags (2026-12-17):** the server body now jumps only when the game's own jump action starts, a moving jump falls from its top as a fall from an edge does, and a delayed tag change counts from the start of its record. Tests only; not played live yet.",
+    "**Play log fix (2026-12-17):** a held interaction (a crafting station, a trading post) now writes one play log line per press, not one per input. Tests only.",
+    "**Faction intro notes (2026-12-17):** Woes of the Wise and The Idle Squire no longer stall with an empty task list. The note that the player carries now comes at the step's start, as on retail, and a quest saved in that state gives the note at the next login. Tests only; not played live yet.",
+    "**Quick course after a fall (2026-12-17):** a rider knocked off the mount mid course keeps the course, as on retail: mount again and ride on to the finish. Only the course's time ends it, and a course starts only near its Start node. Tests only; not played live yet.",
+    "**Sprint U-turn after a short stop (2026-12-16):** a fast left-right strafe with a short stop in between now waits for the stop to end before the sprint U-turn, as on retail, and the stop brakes at the client's own rate while a key is held. On the retail bot's movement block the start differences fell by about a quarter; the bow and sword windows did not get worse. Tests and the retail bot only; not played live yet.",
+    "**Aim key no longer draws a sword (2026-12-16):** with block bound to its own key, right mouse (aim) still drew a sheathed sword and shield in an odd pose, and the next block then played the wrong animation. Now only the block key draws a melee weapon, and only the aim key draws a bow or gun. Tests only; not played live again yet.",
+    "**Road speed after a roll (2026-12-16):** a dodge roll now starts the road sprint boost's 3 s wait again, as on retail. The body kept its sprint time across the roll and ran at road speed too early, so the client snapped it back. On the retail bot's bow window the place gap at the end fell from 1.17 m to 0.30 m. Checked with the retail bot on the local server; not played live by a player yet.",
+    "**Retail judge for bow and musket (2026-12-15):** the retail bot is the one retail judge. It now also reports the layer starts each side makes, the start stamps of ours that break retail's rule, and the differences of each field. The bot now starts each window the way retail does: it draws retail's weapon with retail's own key press and plays retail's inputs of the two seconds before the window, so a sword window and two bow windows are judged. Before each window it now empties the bag, which had grown each run until the character was too heavy to move, and takes off gear that retail does not wear in that window; on a bow window the missing layer starts fell from 14 to 5, with 7 starts that ours makes and retail does not. No musket window can be played yet. Tests only; the snap-back itself is not fixed.",
+    "**Too heavy to move (2026-12-16):** a character over the weight limit no longer slides along while its moves are blocked. The game's actions stop every move at that weight, but a held move key still moved the body. Now the body stands while no move action runs. Checked with the retail bot on the local server; not played live by a player yet.",
+    "**Block on its own key (2026-12-15):** a player who rebinds block and not aim can block again. The server read the aim input as the block. Now block and aim each read their own input. Tests only; not played live yet.",
+    "**Syndicate talk with Aventus (2026-12-15):** after the alpha, a talk with Aventus at the enclave now ends the step. The client names an NPC by the name its variants share (@9807_Aventus); the step wanted the record id (9807_Aventus_01). The same gap hit 388 talk steps. Not seen live.",
+    "**Sim tests fast and capped (2026-12-15):** `just test-sim-fast` runs 2753 sim tests in under a minute; `just test-sim-slow` runs the 74 tests on the real level and retail data in about 2 minutes for each walk map mode. Each run has a hard 8 GB cap with no swap and a 15-minute limit. Before, one full run took 9 to 80 minutes and one ran 5 hours and filled the swap. The flaky mount test is fixed, and a replay of the live rail jump is a test now.",
     "**Pad stick turns (2026-12-14):** a stick pulled back at a sprint can now play the 180-degree sprint turn, and a stick turn changes the run at the keys' turn rates, not in one record. A sprint stops only when the stick drops under 0.84 with no move key, as on retail, and the sprint turn runs the new way after its animation turned the body. The charged heavy of a pad sends retail's state and sequence. Tests and a replay of two retail pad runs; not played yet.",
     "**Player collision rebuild (2026-12-14):** the player body now slides along railings, fences, posts and crates as a capsule and keeps the speed of the keys. Before, rays stood the body still at a town railing for up to 26 records. A replay of 12 retail captures (2825 walking windows): stops retail does not have went from 4.29 % to 3.02 %, the 90th percentile gap from 1.66 m to 1.55 m. Tests and replay only; not played yet. Open: the tutorial walk replay test (90th percentile 1.03 m, limit 0.97 m, red before the change too) and the mounted replay median (0.454 m, limit 0.45 m).",
     "**Flail and shield sheathe (2026-12-14):** a flail with a shield in the off hand now sheathes in the time of the animation the client builds it on. Before, the server kept the sheathe for 18 records where the client kept it 12 to 14, so the client played the sheathe again and the weapon did not stay away. Tests only; not played yet.",
@@ -7180,9 +7429,10 @@
     "Mob recheck (2026-12-11, tests): one hit per swing per DamageKey per target; Flee config pick (MotionKind::Flight) for 58 of 59 fleeing archetypes; mob body from config 0 or own capsule, x CharacterScale, offset by facing (creature table collider_offset_mm); mob stop = radius x scale + player radius from the body middle (2,076 sim tests in both walk map modes, clippy -D warnings).",
     "Mob steps stop at the players' bodies (2026-12-12, tests): MindState::clear_of folds the target's and every near player's body (heights must meet, CharacterBody::spans) over each move, strafe and root motion step (2,084 sim tests in both walk map modes, clippy -D warnings).",
     "Lying creature bodies (2026-12-12, tests): the creature table gives each lying capsule half its middle line (collider_line_mm); Mobs::capsule turns it by the mob's facing; AmongCharacters, MindState::clear_of and short_of_target, the lunge, homing, swept and wedge hit tests meet the whole line; earth wolf head on 1.97 m, side on its radius, keys and pad, both walk map modes.",
-    "Admin Gear page (2026-12-11, tests): every item a game master can give, found by name, id and the game's trading groups, with icons, given to a player in the game through the GM give route."
+    "Admin Gear page (2026-12-11, tests): every item a game master can give, found by name, id and the game's trading groups, with icons, given to a player in the game through the GM give route.",
+    "Territory standing bonus caps and offers (2026-12-15, tests): the 14-point cap per bonus is gone (each bonus takes up to its `MaxLevel`, the pool up to 300), and the server refuses a bonus that the row of the next standing level does not offer."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-12-14",
-  "lastCommit": "6a655ca0"
+  "updated": "2026-12-18",
+  "lastCommit": "08c90eb9"
 }

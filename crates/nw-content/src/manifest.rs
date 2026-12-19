@@ -14,7 +14,8 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::layout::{
-    ContentLayout, FILES, FileRef, LEVEL_PLACEHOLDER, LayoutError, Source, Topic, write_atomic,
+    ContentLayout, FILES, FileRef, LEVEL_PLACEHOLDER, LayoutError, Source, Topic, slash_path,
+    write_atomic,
 };
 
 /// The manifest's file name in a build folder.
@@ -144,7 +145,7 @@ fn one_name(path: &Path, here: Option<&Path>) -> String {
     let shown = here
         .and_then(|here| plain.strip_prefix(here).ok())
         .unwrap_or(&plain);
-    shown.to_string_lossy().into_owned()
+    slash_path(shown)
 }
 
 impl Manifest {

@@ -31,7 +31,7 @@ use super::abilities::{
     PlayerHolder,
 };
 use super::fishing::FISHING_SLOT;
-use super::gathering::CageGather;
+use super::gathering::{CageGather, GATHER_IMPACT_MARKER};
 use super::gear::{Gear, HandMove, unix_ns};
 use super::hit_reaction::GRIT_MAX;
 use crate::player_content::PlayerContent;
@@ -41,6 +41,16 @@ use crate::tail_trace::{InputPart, PartClock};
 const CENTI_PER_UNIT: f32 = 100.0;
 /// The client setting that lets a weapon shoot with no ammo ([`CLIENT_SETTINGS_ON`]).
 const AMMOLESS_SETTING: &str = "javelin.enable-ammoless-weapons";
+/// The sprint delay that a reload, a shot, an attack or a landing puts on (`NoSprint`, 0.85 s).
+/// The sprint lists test it by name (`Sprint_Start`, `Sprint`: `Not StatusEffect`), so it keeps
+/// a new sprint from starting; the engine test `IfCanSprint` does not read it (its rule:
+/// `nw_sim_core::cage_runner`). Observed (retail client traces 2026-12-16 a, b and d and
+/// 2026-12-17 a): after a dodge the musket reload started again and `Sprint_Start` waited the
+/// delay's 0.85 s (2 of 2), yet 2 of 2 `Nav_Stop` starts at 4.5 m/s or more with the delay on
+/// picked the `Sprint` row (2026-12-16 d record 6784, `Nav_Stop_2H_Ranged_Stand_Sprint`); ours
+/// read `IfCanSprint` false and played the `Run` row. Whether the other `NoSprint` effects stop
+/// `IfCanSprint`: Unknown.
+const SPRINT_DELAY_EFFECT: &str = "Sprint_Delay_Timer";
 /// The facts of a player for its runner's tests that the world holds (its vitals, its mount,
 /// what it belongs to, its place), read before the player itself ([`step`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -264,6 +274,18 @@ pub(super) fn runner_facing_yaw(player: &Player, record: &InputRecord) -> Option
     }
 }
 
+/// Notes the capsule sizes `fits` that fit where a player's body stands in `noted`: whether they
+/// changed. The inventory and storage (`Inventory_UI`, `ResizeType` `Default`) and a gather
+/// (`Gather`, `Crouch`) start only where their capsule fits; where it does not, the client takes
+/// the server's state and closes the screen (live 2026-12-12). A Discord report (16 Dec): on one
+/// self-hosted server the inventory and storage closed at once and no gather started, on flat
+/// ground too; the change shows where the server found no room.
+pub(super) fn note_capsule_fits(noted: &mut ControllerFits, fits: ControllerFits) -> bool {
+    let changed = *noted != fits;
+    *noted = fits;
+    changed
+}
+
 /// Reads input `record` (frame time `frame_s`, counter `counter`) of `player` into its script
 /// runner `runner` at `now_ms` (`server_ms` on the server clock, which the status effect store
 /// keeps), with the body turned `body_turn_deg` clockwise of the camera, the weapon in the hand
@@ -311,6 +333,15 @@ pub(super) fn step(
     parts.input(InputPart::ActionFacts);
     let height_to_ground_m = height_to_ground(player, ground);
     let controller_fits = ControllerFits::at(ground, player.tracked.position());
+    if note_capsule_fits(&mut player.capsule_fits, controller_fits) {
+        tracing::debug!(
+            player = player.number,
+            at = ?player.tracked.position(),
+            standing = controller_fits.default,
+            crouched = controller_fits.crouch,
+            "capsule fit changed"
+        );
+    }
     let traversal = TraversalFacts::ahead(
         ground,
         player.tracked.position(),
@@ -320,7 +351,11 @@ pub(super) fn step(
     let body = BodyFacts {
         // A speed of a few metres a second.
         centi_mps: (right.hypot(forward) * CENTI_PER_UNIT).round() as i32,
-        control: player.status_effects.control(&content.status_effects),
+        control: player
+            .status_effects
+            .control_where(&content.status_effects, |rule| {
+                rule.id != SPRINT_DELAY_EFFECT
+            }),
         mounted: player.tracked.is_mounted(),
         encumbrance: health.encumbrance,
         height_to_ground_m,
@@ -426,6 +461,10 @@ pub(super) fn step(
         parts.input(InputPart::ActionRunner);
         let markers =
             MoveMarkers::read(|marker| runner.marker(player.slayer.cage_state(), &frame, marker));
+        player.gather_impacts.note(
+            runner.marker(player.slayer.cage_state(), &frame, GATHER_IMPACT_MARKER),
+            now_ms,
+        );
         // The body turns by the running actions' facing entries and rolls by their clip motion.
         let body_motion = runner.body_motion(player.slayer.cage_state(), &frame);
         parts.input(InputPart::ActionMarkers);
@@ -496,9 +535,34 @@ mod tests {
 
     use super::super::attack::INPUT_RECORD_MS;
     use super::super::members::own_state_counter;
-    use super::super::tests::{NOW, camera_record, connection, join, runner_world, tick};
+    use super::super::tests::{
+        NOW, TEST_OWN_STATE_LEAD, camera_record, connection, join, runner_world, tick,
+    };
     use super::super::{Body, gear};
     use super::*;
+
+    /// A fit is noted once per change: the first step and each change of a size.
+    #[test]
+    fn a_capsule_fit_is_noted_when_it_changes() {
+        let open = ControllerFits {
+            default: true,
+            crouch: true,
+            prone: true,
+            mount: true,
+        };
+        let low_roof = ControllerFits {
+            default: false,
+            ..open
+        };
+        let mut noted = ControllerFits::default();
+        assert!(note_capsule_fits(&mut noted, open), "the first step");
+        assert!(!note_capsule_fits(&mut noted, open), "no change");
+        assert!(
+            note_capsule_fits(&mut noted, low_roof),
+            "the standing capsule"
+        );
+        assert_eq!(noted, low_roof);
+    }
 
     /// A record that asks for the interaction animation of an inn's mirrored bed (kind 64, the
     /// live target of 2026-12-09 17:11:14 UTC) gives the runner's `Interaction` source the bed's
@@ -625,7 +689,7 @@ mod tests {
             let at = NOW + u64::from(counter) * u64::from(INPUT_RECORD_MS);
             let _ = world.move_from_input(&connection(1), &[record], at);
             let mut player = world.world.get_mut::<Player>(entity).expect("player");
-            let number = own_state_counter(counter);
+            let number = own_state_counter(TEST_OWN_STATE_LEAD, counter);
             player.slayer.advance(number, at);
             let due = player.slayer.take_due();
             if counter == PRESS {
@@ -648,7 +712,10 @@ mod tests {
             rest,
             Some(&(
                 Some(UPPER_REST_STATE),
-                Some(own_state_counter(PRESS + SHEATHE_RECORDS))
+                Some(own_state_counter(
+                    TEST_OWN_STATE_LEAD,
+                    PRESS + SHEATHE_RECORDS
+                ))
             )),
             "the second slot rests as the sheathe ends: {second_slot:?}"
         );
@@ -752,7 +819,7 @@ mod tests {
                     None,
                     "{device:?}: the weapon stays away"
                 );
-                let number = own_state_counter(counter);
+                let number = own_state_counter(TEST_OWN_STATE_LEAD, counter);
                 player.slayer.advance(number, at);
                 let due = player.slayer.take_due();
                 if counter >= PRESS
@@ -922,10 +989,9 @@ mod tests {
         const YAW: f32 = 3.124;
         const WALL_TOP_M: f32 = 125.8;
         const TOP_TOLERANCE_M: f32 = 0.05;
-        let layout = nw_content::layout::repo_layout();
-        let (ground, _) =
-            nw_sim_core::player_level_ground(&layout, nw_world::dungeon_scripts::OPEN_WORLD_LEVEL)
-                .expect("the open world");
+        let (ground, _) = nw_sim_core::test_support::installed_player_ground(
+            nw_world::dungeon_scripts::OPEN_WORLD_LEVEL,
+        );
         let way = [-YAW.sin(), YAW.cos()];
         let mantle = TraversalFacts::ahead(&ground, FEET, way)
             .mantle
@@ -1012,10 +1078,9 @@ mod tests {
                 None,
             ),
         ];
-        let layout = nw_content::layout::repo_layout();
-        let (ground, _) =
-            nw_sim_core::player_level_ground(&layout, nw_world::dungeon_scripts::OPEN_WORLD_LEVEL)
-                .expect("the open world");
+        let (ground, _) = nw_sim_core::test_support::installed_player_ground(
+            nw_world::dungeon_scripts::OPEN_WORLD_LEVEL,
+        );
         for (feet, yaw, slide) in LEDGES {
             let keys_way = [-yaw.sin(), yaw.cos()];
             assert!(

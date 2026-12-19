@@ -101,6 +101,29 @@ impl LedgerSlot {
     }
 }
 
+/// The whole framed client message of `type_index` with `body` (`[CRC][length][16 session
+/// bytes][envelope]`, the session bytes zero), as the client sends it.
+///
+/// # Errors
+///
+/// Returns [`RepError`] when the message does not encode.
+pub fn client_payload(type_index: u64, body: Vec<u8>) -> Result<Vec<u8>, RepError> {
+    let envelope = Envelope::message(TypeId::FileSlot(type_index), body).encode()?;
+    Ok(encode_client_message(&ZERO_SESSION, &envelope)?)
+}
+
+/// The server messages of one carrier message's `payload`.
+///
+/// # Errors
+///
+/// Returns [`RepError`] when the payload or a message does not read.
+pub fn server_envelopes(payload: &[u8]) -> Result<Vec<Envelope>, RepError> {
+    decode_server_messages(payload)?
+        .into_iter()
+        .map(|bytes| Ok(Envelope::decode(bytes)?))
+        .collect()
+}
+
 /// The client side of one REP connection.
 pub struct RepClient {
     dtls: DtlsSession,
@@ -168,8 +191,7 @@ impl RepClient {
                         events.push(RepEvent::Connected);
                     }
                     Event::Message(message) => {
-                        for bytes in decode_server_messages(&message.payload)? {
-                            let envelope = Envelope::decode(bytes)?;
+                        for envelope in server_envelopes(&message.payload)? {
                             events.push(self.message(message.channel, envelope)?);
                         }
                     }
@@ -222,9 +244,8 @@ impl RepClient {
         type_index: u64,
         body: Vec<u8>,
     ) -> Result<(), RepError> {
-        let envelope = Envelope::message(TypeId::FileSlot(type_index), body).encode()?;
-        let message = encode_client_message(&ZERO_SESSION, &envelope)?;
-        self.carrier.send(channel, reliable, &message)?;
+        self.carrier
+            .send(channel, reliable, &client_payload(type_index, body)?)?;
         Ok(())
     }
 

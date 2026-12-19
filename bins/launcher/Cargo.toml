@@ -15,8 +15,12 @@ path = "src/main.rs"
 [dependencies]
 base64.workspace = true
 chrono.workspace = true
+crc32fast.workspace = true
 hex.workspace = true
 image.workspace = true
+# The Lua pop-up patch (src/patch_lua.rs) reads the client pak and its Oodle entries.
+nw-formats.workspace = true
+nw-oodle.workspace = true
 nw-protocol.workspace = true
 open.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }

@@ -22,6 +22,8 @@ pub struct DueTicks {
 pub struct TickClock {
     start_us: u64,
     next_tick: u64,
+    /// The half tick ([`TickClock::half_deadline_us`]) that ran last.
+    half_ran_us: Option<u64>,
 }
 
 impl TickClock {
@@ -30,6 +32,7 @@ impl TickClock {
         Self {
             start_us,
             next_tick: 0,
+            half_ran_us: None,
         }
     }
 
@@ -52,6 +55,16 @@ impl TickClock {
         let last = self.next_tick.checked_sub(1)?;
         let (from, to) = (self.deadline_us(last), self.deadline_us(self.next_tick));
         Some(from + (to - from) / 2)
+    }
+
+    /// Whether the half tick is due at `now_us`: it is past and has not run yet. It counts as
+    /// run. A caller asks only when no tick is due.
+    pub fn half_due(&mut self, now_us: u64) -> bool {
+        let half = self
+            .half_deadline_us()
+            .filter(|half| now_us >= *half && self.half_ran_us != Some(*half));
+        self.half_ran_us = half.or(self.half_ran_us);
+        half.is_some()
     }
 
     /// The ticks due at `now_us`; they count as run.
@@ -134,6 +147,22 @@ mod tests {
         clock.due(START + LATE);
         let next = clock.next_deadline_us();
         assert_eq!(clock.half_deadline_us(), Some(next - HALF_TICK_US - 1));
+    }
+
+    #[test]
+    fn the_half_tick_runs_once_between_two_ticks() {
+        const HALF_TICK_US: u64 = 16_666;
+        let mut clock = TickClock::new(START);
+        assert!(!clock.half_due(START), "before the first tick");
+        clock.due(START);
+        assert!(!clock.half_due(START + HALF_TICK_US - 1), "not yet");
+        assert!(clock.half_due(START + HALF_TICK_US));
+        assert!(!clock.half_due(START + HALF_TICK_US + 1), "it ran");
+        clock.due(clock.next_deadline_us());
+        assert!(
+            clock.half_due(clock.next_deadline_us() - 1),
+            "the next half tick"
+        );
     }
 
     #[test]

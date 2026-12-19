@@ -81,6 +81,10 @@ pub fn input_records(bytes: &[u8]) -> Vec<(u64, InputRecord, sim::camera::Record
 /// dash drains on every moving record, also in a mounted jump (retail drains nothing in the air,
 /// [`MountDash::tick`]).
 const RIDE_GROUNDED: bool = true;
+/// The right-click a replayed body moves by ([`sim::camera::RightClick`]). Retail records
+/// with the default binds hold the block and the aim input together, so the block key gives
+/// the block or aim pace of every weapon.
+const REPLAY_RIGHT_CLICK: sim::camera::RightClick = sim::camera::RightClick::Blocks;
 
 /// A ride of the replay: retail's own mount states and the mount's speeds and stamina. The body
 /// gets on and off as retail's `m_isMounted` says; the dash comes from the keys
@@ -138,7 +142,7 @@ impl Riding<'_> {
                     }
                     next += 1;
                 }
-                let moving = sim::camera::track_input(record, *view, false)
+                let moving = sim::camera::track_input(record, *view, false, REPLAY_RIGHT_CLICK)
                     .is_some_and(|input| input.character.intent.moves());
                 dash.read_keys(record, mounted, &mut change);
                 dash.tick(view.frame_s(), moving, RIDE_GROUNDED, mounted, &mut change);
@@ -360,7 +364,7 @@ pub fn key_moves<'a>(
             newest,
             charge_play,
         } = message;
-        let aiming = newest.1.blocking();
+        let aiming = newest.1.aim_held();
         let played = first
             .filter(|_| fire == sim::world::KeyFire::Attacks)
             .and_then(|attack| {
@@ -638,7 +642,8 @@ pub fn key_windows(
                     body.set_mount_dash(ride.dashing);
                 }
             }
-            let Some(input) = sim::camera::track_input(record, *view, false) else {
+            let Some(input) = sim::camera::track_input(record, *view, false, REPLAY_RIGHT_CLICK)
+            else {
                 continue;
             };
             let mounted = body.is_mounted();
@@ -1349,7 +1354,9 @@ mod tests {
                     .iter()
                     .take_while(|(time_ms, ..)| *time_ms < next_ms)
                 {
-                    let Some(input) = sim::camera::track_input(record, *view, false) else {
+                    let Some(input) =
+                        sim::camera::track_input(record, *view, false, REPLAY_RIGHT_CLICK)
+                    else {
                         continue;
                     };
                     let feet = body.position();

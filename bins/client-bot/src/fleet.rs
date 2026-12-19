@@ -722,7 +722,10 @@ mod tests {
         assert_eq!(used.resident_bytes, 2048 * BYTES_PER_KIB);
         assert!((used.cpu_seconds - 3.0).abs() < f64::EPSILON);
         assert_eq!(ProcessUse::parse("", STAT), None);
-        assert!(ProcessUse::now().is_some(), "the test runs on Linux");
+        // Reading the live process use reads /proc, which only Unix has.
+        if cfg!(unix) {
+            assert!(ProcessUse::now().is_some(), "the test runs on Linux");
+        }
     }
 
     #[test]

@@ -14,6 +14,8 @@ pub mod instance_link;
 pub mod igw_live_settings;
 pub mod igw_market;
 pub mod invite_rules;
+#[cfg(test)]
+mod log_lines;
 pub mod login;
 pub mod loop_clock;
 pub mod maintenance;
@@ -21,6 +23,7 @@ pub mod mob_ai;
 pub mod mob_homing;
 pub mod mobs;
 pub mod objectives;
+pub mod offline;
 pub mod placed_points;
 pub mod player_content;
 pub mod quest_walk;

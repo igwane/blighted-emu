@@ -17,6 +17,41 @@ use crate::progression::{from_column, small_column, to_column};
 /// The column of the selected weapon option (world migration 0055).
 const HELD_WEAPON_OPTION: &str = "held_weapon_option";
 
+/// The field name of a cooldown's end in errors.
+const COOLDOWN_END: &str = "ability cooldown end";
+
+/// The end of an ability cooldown with no end (`SetCooldownTimer IndefiniteCooldown`, a Power
+/// Shot load): [`SavedAbilityCooldown::end_us`] of a cooldown that runs until the next start of
+/// its ability.
+pub const ENDLESS_COOLDOWN_END_US: u64 = u64::MAX;
+
+/// How the `end_us` column (`BIGINT`) stores [`ENDLESS_COOLDOWN_END_US`], which does not fit it.
+/// Live 2026-12-17: a save while a Power Shot load ran failed with "ability cooldown end is out
+/// of range", and the whole progression save with it. No real end reaches this value (it is
+/// about 292,000 years after 2000).
+const ENDLESS_COOLDOWN_END_COLUMN: i64 = i64::MAX;
+
+/// The `end_us` column of the cooldown end `end_us`.
+fn cooldown_end_column(end_us: u64) -> Result<i64, DbError> {
+    if end_us == ENDLESS_COOLDOWN_END_US {
+        return Ok(ENDLESS_COOLDOWN_END_COLUMN);
+    }
+    to_column(end_us, COOLDOWN_END)
+        .ok()
+        .filter(|column| *column != ENDLESS_COOLDOWN_END_COLUMN)
+        .ok_or(DbError::OutOfRange {
+            field: COOLDOWN_END,
+        })
+}
+
+/// The cooldown end of the `end_us` column `column`.
+fn cooldown_end_from_column(column: i64) -> Result<u64, DbError> {
+    if column == ENDLESS_COOLDOWN_END_COLUMN {
+        return Ok(ENDLESS_COOLDOWN_END_US);
+    }
+    from_column(column, COOLDOWN_END)
+}
+
 /// A character's health, mana and stamina; mana and stamina in thousandths.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SavedVitals {
@@ -107,7 +142,7 @@ pub(crate) async fn character_log_out_state(
                     ability: from_column(ability, "ability cooldown ability")?,
                     key: from_column(i64::from(key), "ability cooldown key")?,
                     start_us: from_column(start_us, "ability cooldown start")?,
-                    end_us: from_column(end_us, "ability cooldown end")?,
+                    end_us: cooldown_end_from_column(end_us)?,
                 })
             })
             .collect::<Result<_, DbError>>()?,
@@ -160,9 +195,49 @@ pub(crate) async fn save_character_log_out_state(
         .bind(i64::from(cooldown.ability))
         .bind(i16::from(cooldown.key))
         .bind(to_column(cooldown.start_us, "ability cooldown start")?)
-        .bind(to_column(cooldown.end_us, "ability cooldown end")?)
+        .bind(cooldown_end_column(cooldown.end_us)?)
         .execute(&mut **transaction)
         .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cooldown end of a retail save, microseconds since 2000-01-01.
+    const RETAIL_END_US: u64 = 846_118_015_000_000;
+
+    #[test]
+    fn an_endless_cooldown_end_fits_its_column_and_comes_back_endless() {
+        let column = cooldown_end_column(ENDLESS_COOLDOWN_END_US).expect("endless end saves");
+        assert_eq!(
+            cooldown_end_from_column(column).ok(),
+            Some(ENDLESS_COOLDOWN_END_US)
+        );
+        let column = cooldown_end_column(RETAIL_END_US).expect("a real end saves");
+        assert_eq!(cooldown_end_from_column(column).ok(), Some(RETAIL_END_US));
+    }
+
+    #[test]
+    fn a_finite_end_past_the_column_is_refused() {
+        for end_us in [ENDLESS_COOLDOWN_END_COLUMN.unsigned_abs(), u64::MAX - 1] {
+            assert!(
+                matches!(
+                    cooldown_end_column(end_us),
+                    Err(DbError::OutOfRange {
+                        field: COOLDOWN_END
+                    })
+                ),
+                "{end_us}"
+            );
+        }
+        assert!(matches!(
+            cooldown_end_from_column(-1),
+            Err(DbError::OutOfRange {
+                field: COOLDOWN_END
+            })
+        ));
+    }
 }

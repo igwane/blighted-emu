@@ -5912,7 +5912,7 @@ mod retail_tests {
         }
         assert!(off.is_empty(), "{off:?}");
         // The level lists the group's spawn at the capital.
-        let world = nw_world::WorldFile::load(&layout, OPEN_WORLD_LEVEL).expect("world file");
+        let world = open_world_file();
         let id = lowercase_crc32(BARREL);
         assert!(world.vitals.iter().any(|spawn| {
             spawn.vitals_id == id
@@ -6028,7 +6028,7 @@ mod retail_tests {
             (0xcb17fa05, 6898.0, 2080.0),
         ];
         let layout = nw_content::layout::repo_layout();
-        let world = nw_world::WorldFile::load(&layout, OPEN_WORLD_LEVEL).expect("world file");
+        let world = open_world_file();
         let bundle = nw_content::ContentBundle::load(&layout).expect("the content bundle");
         let data = CombatData::from_tables(&bundle.tables, &CombatRows::default()).expect("rows");
         let (looks, _) = MobLooks::of(&MobPrefabs::load(&layout).expect("the prefab table"));
@@ -6129,7 +6129,7 @@ mod retail_tests {
             z: 64.19,
         };
         let layout = nw_content::layout::repo_layout();
-        let world = nw_world::WorldFile::load(&layout, OPEN_WORLD_LEVEL).expect("world file");
+        let world = open_world_file();
         let boxes =
             nw_world::structure_boxes::StructureBoxes::load(&layout).expect("structure boxes");
         let index = world
@@ -6142,7 +6142,7 @@ mod retail_tests {
             })
             .and_then(|index| u32::try_from(index).ok())
             .expect("the veil's spawn");
-        let mut mobs = Mobs::new(world.vitals.into(), &test_combat());
+        let mut mobs = Mobs::new(world.vitals.clone().into(), &test_combat());
         assert_eq!(mobs.set_structure_boxes(&boxes), boxes.boxes.len());
         let veil = mobs.hit_box(mob_entity(index)).expect("its box");
         let spawn = Position {
@@ -6894,32 +6894,63 @@ mod retail_tests {
         mob_on_real_ground(JANSZOON_ID, JANSZOON, JANSZOON_SPAWN, Arc::default())
     }
 
-    /// The real ground of the open world.
-    fn real_ground() -> RealGround {
+    /// The mobs' ground of the open world, as the live sim builds it (`run::load_level`): the
+    /// AI bodies of the level and its navigation marks. Read once per test program and shared
+    /// by its tests: each test read the level files for itself, up to 17 times in one test
+    /// (one per bearing), and side by side they took all the memory of the host.
+    fn mob_ground() -> nw_sim_core::LevelGround<Arc<nw_world::WorldFile>> {
+        use std::sync::OnceLock;
+
         use nw_sim_core::LevelGround;
         use nw_world::WorldFile;
         use nw_world::collision::LevelCollision;
         use nw_world::collision_index::CollisionIndex;
-        let layout = nw_content::layout::repo_layout();
-        let world = WorldFile::load(&layout, OPEN_WORLD_LEVEL).expect("world file");
-        let collision = LevelCollision::load(&layout, OPEN_WORLD_LEVEL).expect("collision file");
-        // The mobs' ground of the live sim (`run::load_level`): the AI bodies of the level and
-        // its navigation marks.
-        let mob_bodies = collision.bodies_for(nw_world::collision::QueryFilter::Ai);
-        let nav_marks = collision.nav_marks.clone();
-        let index = Arc::new(CollisionIndex::new(LevelCollision {
-            deferred: Vec::new(),
-            ..collision
-        }));
-        let marks = Arc::new(nw_world::collision_index::NavMarkIndex::of(
-            &index, &nav_marks,
-        ));
+        static GROUND: OnceLock<LevelGround<Arc<WorldFile>>> = OnceLock::new();
+        GROUND
+            .get_or_init(|| {
+                let layout = nw_content::layout::repo_layout();
+                let world = WorldFile::load(&layout, OPEN_WORLD_LEVEL).expect("world file");
+                let collision =
+                    LevelCollision::load(&layout, OPEN_WORLD_LEVEL).expect("collision file");
+                let mob_bodies = collision.bodies_for(nw_world::collision::QueryFilter::Ai);
+                let nav_marks = collision.nav_marks.clone();
+                let index = Arc::new(CollisionIndex::new(LevelCollision {
+                    deferred: Vec::new(),
+                    ..collision
+                }));
+                let marks = Arc::new(nw_world::collision_index::NavMarkIndex::of(
+                    &index, &nav_marks,
+                ));
+                LevelGround::new(Arc::new(world), Arc::new(index.with_bodies(mob_bodies)))
+                    .with_marks(marks)
+            })
+            .clone()
+    }
+
+    /// The real ground of the open world: the shared [`mob_ground`] with a walk map layer of
+    /// its own.
+    fn real_ground() -> RealGround {
         nw_sim_core::walk_map::WalkMapGround::new(
-            LevelGround::new(Arc::new(world), Arc::new(index.with_bodies(mob_bodies)))
-                .with_marks(marks),
+            mob_ground(),
             nw_sim_core::walk_map::MOB_BODY,
             std::env::var_os(WALK_MAP_VARIABLE).is_some(),
         )
+    }
+
+    /// The open world's world file, the one of the shared [`mob_ground`].
+    fn open_world_file() -> Arc<nw_world::WorldFile> {
+        Arc::clone(mob_ground().terrain())
+    }
+
+    /// The level spawn of `world` at index `spawn` with its design AI alone: a world file of
+    /// that spawn's AI (index 0), the level's AI profiles and its paths.
+    fn lone_spawn(world: &nw_world::WorldFile, spawn: usize) -> nw_world::WorldFile {
+        nw_world::WorldFile {
+            vitals_ai: vec![world.vitals_ai[spawn].clone()],
+            ai_profiles: world.ai_profiles.clone(),
+            paths: world.paths.clone(),
+            ..nw_world::WorldFile::default()
+        }
     }
 
     /// The mob of vitals id `vitals_id`, shown with slice asset `slice`, at `position` of the
@@ -7013,9 +7044,7 @@ mod retail_tests {
         const OUT_M: f32 = 30.0;
         const HOLD_MS: u64 = 10_000;
         // His spawn's route of the real level: three points by his spawn, 41.9 to 42.5 m high.
-        let mut world =
-            nw_world::WorldFile::load(&nw_content::layout::repo_layout(), "newworld_vitaeeterna")
-                .expect("world file");
+        let world = open_world_file();
         let spawn = world
             .vitals
             .iter()
@@ -7025,7 +7054,7 @@ mod retail_tests {
                     < JANSZOON_SPAWN_MATCH_M
             })
             .expect("his spawn");
-        world.vitals_ai = vec![world.vitals_ai[spawn].clone()];
+        let world = lone_spawn(&world, spawn);
         let ai = MobAi::new(retail_data(), AiRates::default(), LookAssets::default());
         let (mut mobs, ground) = mob_on_real_ground(
             JANSZOON_ID,
@@ -7110,9 +7139,7 @@ mod retail_tests {
         const HIT_EVERY_MS: u64 = 1_000;
         /// The slice's `CombatLeashDistance` (`corrupted_sailor_1h_sword`).
         const COMBAT_LEASH_M: f32 = 50.0;
-        let mut world =
-            nw_world::WorldFile::load(&nw_content::layout::repo_layout(), OPEN_WORLD_LEVEL)
-                .expect("world file");
+        let world = open_world_file();
         let spawn = world
             .vitals
             .iter()
@@ -7123,7 +7150,7 @@ mod retail_tests {
             })
             .expect("its spawn");
         let position = world.vitals[spawn].position;
-        world.vitals_ai = vec![world.vitals_ai[spawn].clone()];
+        let world = lone_spawn(&world, spawn);
         let ai = MobAi::new(retail_data(), AiRates::default(), LookAssets::default());
         let design_ai = crate::mob_ai::resolve_ai(&world, &ai);
         let mut stuck = Vec::new();
@@ -7358,7 +7385,7 @@ mod retail_tests {
     fn zz_sweep_patrol_resets() {
         let started = Instant::now();
         let layout = nw_content::layout::repo_layout();
-        let world = nw_world::WorldFile::load(&layout, OPEN_WORLD_LEVEL).expect("world file");
+        let world = open_world_file();
         let bundle = nw_content::ContentBundle::load(&layout).expect("the content bundle");
         let prefabs = nw_content::mob_prefabs::MobPrefabs::load(&layout).expect("prefabs");
         let looks: LookAssets = prefabs.default_assets().collect();
@@ -7571,9 +7598,7 @@ mod retail_tests {
     /// its position, and the design AI of that spawn alone (index 0).
     fn open_world_spawn(id: &str, spawn_xy: [f32; 2]) -> ([f32; 3], Arc<[Option<SpawnAi>]>) {
         const SPAWN_MATCH_M: f32 = 1.0;
-        let mut world =
-            nw_world::WorldFile::load(&nw_content::layout::repo_layout(), OPEN_WORLD_LEVEL)
-                .expect("world file");
+        let world = open_world_file();
         let spawn = world
             .vitals
             .iter()
@@ -7584,7 +7609,7 @@ mod retail_tests {
             })
             .expect("its spawn");
         let position = world.vitals[spawn].position;
-        world.vitals_ai = vec![world.vitals_ai[spawn].clone()];
+        let world = lone_spawn(&world, spawn);
         let ai = MobAi::new(retail_data(), AiRates::default(), LookAssets::default());
         (position, crate::mob_ai::resolve_ai(&world, &ai))
     }
@@ -7722,8 +7747,7 @@ mod retail_tests {
         const THROW: &str = "Drowned_Miner_Throw";
         const DISTANCE_M: f32 = 7.5;
         const RUN_MS: u64 = 20_000;
-        let spawn = nw_world::WorldFile::load(&nw_content::layout::repo_layout(), OPEN_WORLD_LEVEL)
-            .expect("world file")
+        let spawn = open_world_file()
             .vitals
             .iter()
             .find(|vitals| vitals.vitals_id == lowercase_crc32(ID))
@@ -8047,9 +8071,7 @@ mod retail_tests {
             (CRAWLER_ID, CRAWLER, CRAWLER_SPAWN_XY),
             (SWORD_ID, SWORD, SWORD_SPAWN_XY),
         ] {
-            let mut world =
-                nw_world::WorldFile::load(&nw_content::layout::repo_layout(), OPEN_WORLD_LEVEL)
-                    .expect("world file");
+            let world = open_world_file();
             let spawn = world
                 .vitals
                 .iter()
@@ -8059,7 +8081,7 @@ mod retail_tests {
                 })
                 .expect("its spawn");
             let position = world.vitals[spawn].position;
-            world.vitals_ai = vec![world.vitals_ai[spawn].clone()];
+            let world = lone_spawn(&world, spawn);
             let points = world.vitals_ai[0]
                 .path
                 .as_ref()
@@ -8487,7 +8509,7 @@ mod retail_tests {
         /// [`MOBS`] (our limit for this gate: 2 %).
         const MAY_LOSE: usize = MOBS / 50;
         let layout = nw_content::layout::repo_layout();
-        let world = nw_world::WorldFile::load(&layout, OPEN_WORLD_LEVEL).expect("world file");
+        let world = open_world_file();
         let prefabs: serde_json::Value = serde_json::from_slice(
             &std::fs::read(layout.file(nw_content::layout::MOB_PREFABS))
                 .expect("the mob prefab table"),

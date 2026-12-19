@@ -47,7 +47,8 @@ fn reuse_port(_: &Socket) -> std::io::Result<()> {
     ))
 }
 
-#[cfg(test)]
+// SO_REUSEPORT (sharing one UDP port between workers) is Unix-only; the whole module is Unix.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

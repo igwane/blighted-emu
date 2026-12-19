@@ -951,9 +951,20 @@ impl StatusEffects {
 
     /// What the held effects keep the holder from doing.
     pub(super) fn control(&self, rules: &StatusEffectRules) -> Control {
-        self.rules(rules).fold(Control::default(), |control, rule| {
-            control.with(rule.control)
-        })
+        self.control_where(rules, |_| true)
+    }
+
+    /// What the held effects that `counted` keeps keep the holder from doing.
+    pub(super) fn control_where(
+        &self,
+        rules: &StatusEffectRules,
+        counted: impl Fn(&StatusEffectRule) -> bool,
+    ) -> Control {
+        self.rules(rules)
+            .filter(|rule| counted(rule))
+            .fold(Control::default(), |control, rule| {
+                control.with(rule.control)
+            })
     }
 
     /// The jump modifier of the held jump pad effect (`JumpModType`, `JumpModScalar`), if any.

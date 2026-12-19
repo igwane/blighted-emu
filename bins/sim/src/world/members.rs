@@ -832,24 +832,11 @@ pub const OWN_STATE_LEAD_FREE: u16 = 128;
 /// from the server's body, and its swings missed the mobs it stood at.
 pub const OWN_STATE_LEAD_RETAIL: u16 = 0;
 
-/// The lead this process numbers its own states with: one for all its worlds, set once at the
-/// start of the sim ([`set_own_state_lead`]).
-static OWN_STATE_LEAD: std::sync::atomic::AtomicU16 =
-    std::sync::atomic::AtomicU16::new(OWN_STATE_LEAD_FREE);
-
-/// Sets how far the own state numbers run ahead of the client's input counter, records.
-pub fn set_own_state_lead(records: u16) {
-    OWN_STATE_LEAD.store(records, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// How far the own state numbers run ahead of the client's input counter, records.
-pub(super) fn own_state_lead() -> u16 {
-    OWN_STATE_LEAD.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// The own state number of the client's input record `counter` ([`own_state_lead`]).
-pub(super) fn own_state_counter(counter: u16) -> u16 {
-    counter.wrapping_add(own_state_lead())
+/// The own state number of the client's input record `counter` in a world whose own state
+/// numbers run `lead` records ahead of the input counter
+/// ([`super::WorldSettings::own_state_lead`]).
+pub(super) const fn own_state_counter(lead: u16, counter: u16) -> u16 {
+    counter.wrapping_add(lead)
 }
 
 /// The number of a player's ALC states while its client numbers its input records: the counter

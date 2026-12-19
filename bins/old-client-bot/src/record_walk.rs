@@ -2030,7 +2030,7 @@ mod tests {
         assert!(newest[1].attack_released() && !newest[1].attack_pressed());
         assert!(!newest[2].attack_pressed() && !newest[2].attack_released());
         assert!(
-            newest.iter().all(|record| record.blocking()),
+            newest.iter().all(|record| record.block_held()),
             "the block is held"
         );
         assert!(!mover.pressing());

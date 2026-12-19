@@ -431,15 +431,6 @@ impl InstanceCatalog {
         }
     }
 
-    /// This catalog with the raid or group trial mode of CRC-32 `crc` in `group`, as
-    /// [`Self::from_tables`] takes it from the game mode row, for a catalog made of modes alone
-    /// ([`Self::build`]).
-    #[must_use]
-    pub fn with_trial_group(mut self, crc: u32, group: TrialGroup) -> Self {
-        self.trial_groups.insert(crc, group);
-        self
-    }
-
     /// The group of the raid or group trial mode of CRC-32 `crc`; `None` for any other mode.
     pub fn trial_group(&self, crc: u32) -> Option<TrialGroup> {
         self.trial_groups.get(&crc).copied()

@@ -48,6 +48,17 @@ use crate::effect_areas::{POLYGON_PRISM_TYPE, PrismOutline, prism_outline};
 use crate::slice_data::{Basis, GUID_LEN, IDENTITY, SliceDataError, transform_from_bytes};
 use crate::slice_triggers::TriggerEvent;
 
+/// `{418D3A41-A6F7-47BD-8F7D-33AE499CC523}` `ParticipantTrackerComponent` (the class name is in
+/// `NewWorld.exe`, `FUN_1427282c0`; its server facet's fields in `FUN_142732050`). Observed: the
+/// root of `enc_worldevent_99b_msq_yonasretreat` holds one ([`ParticipantTracker`]).
+pub const PARTICIPANT_TRACKER_TYPE: [u8; UUID_SIZE] = [
+    0x41, 0x8d, 0x3a, 0x41, 0xa6, 0xf7, 0x47, 0xbd, 0x8f, 0x7d, 0x33, 0xae, 0x49, 0x9c, 0xc5, 0x23,
+];
+/// The name CRC of a participant tracker's grace period, `m_gracePeriodSec` (Observed: 10).
+pub const PARTICIPANT_GRACE_NAME: u32 = 0x7112_5b33;
+/// The name CRC of a participant tracker's game event, `m_participantAddedGameEventId`
+/// (Observed: `99B_MSQ_05_YonasRetreatProx_Added`).
+pub const PARTICIPANT_ADDED_EVENT_NAME: u32 = 0xa80d_5483;
 /// `{48866F1B-791B-4606-A20C-22153D1750FA}` `EncounterManagerComponent`.
 pub const ENCOUNTER_MANAGER_TYPE: [u8; UUID_SIZE] = [
     0x48, 0x86, 0x6f, 0x1b, 0x79, 0x1b, 0x46, 0x06, 0xa2, 0x0c, 0x22, 0x15, 0x3d, 0x17, 0x50, 0xfa,
@@ -754,6 +765,8 @@ pub struct ScriptEntity {
     pub rules: Option<SpawnerRules>,
     /// Its rewards by difficulty.
     pub rewards: Option<DifficultyRewards>,
+    /// Its participant tracker.
+    pub participant_tracker: Option<ParticipantTracker>,
     /// Its creature vitals row ([`CREATURE_VITALS_TYPE`]): a creature slice's own mob.
     pub creature_vitals: Option<String>,
     /// It holds a [`CREATURE_VITALS_TYPE`] component, with or without a row.
@@ -945,6 +958,13 @@ impl SliceScript {
             .find_map(|entity| entity.rewards.as_ref())
     }
 
+    /// The participant tracker of the slice, when an entity holds one.
+    pub fn participant_tracker(&self) -> Option<&ParticipantTracker> {
+        self.entities
+            .iter()
+            .find_map(|entity| entity.participant_tracker.as_ref())
+    }
+
     /// The component of the slice's first gatherable controller state, when it has one.
     pub fn gatherable_component(&self) -> Option<u64> {
         self.entities
@@ -1064,6 +1084,22 @@ pub struct DifficultyRewards {
     pub events: Vec<String>,
     /// The game event of any success; empty for none.
     pub global_event: String,
+}
+
+/// The participants of an encounter ([`PARTICIPANT_TRACKER_TYPE`]): the game event a player
+/// gets when it becomes one, and how long one stays one out of the encounter's volume.
+///
+/// Observed (`99b_msq_05_findingfort`, 127.894 s): the server sent the step
+/// `99B_MSQ_05_d_02_01_02_GameEvent_DefendAdded` complete (event
+/// `99B_MSQ_05_YonasRetreatProx_Added`, the yonas retreat root's event) when the player came
+/// 29.9 m (horizontally) from the root, whose detection sphere is 30 m. The client sent no
+/// interaction then.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParticipantTracker {
+    /// `m_gracePeriodSec`.
+    pub grace_period_s: u32,
+    /// `m_participantAddedGameEventId`; empty for none.
+    pub added_event: String,
 }
 
 struct Names {
@@ -1846,6 +1882,12 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
         read.trigger_area |= component.type_id == TRIGGER_AREA_TYPE;
         match component.type_id {
             ENCOUNTER_MANAGER_TYPE => read.manager = Some(manager(component, names)?),
+            PARTICIPANT_TRACKER_TYPE => {
+                read.participant_tracker = Some(ParticipantTracker {
+                    grace_period_s: number(component, PARTICIPANT_GRACE_NAME)?,
+                    added_event: text(component, PARTICIPANT_ADDED_EVENT_NAME, FIELD_DEPTH)?,
+                });
+            }
             ENCOUNTER_STAGE_TYPE => read.stage = Some(stage(component, names)?),
             OBJECTIVES_TYPE => {
                 read.objectives_component = Some(
@@ -3262,6 +3304,42 @@ mod tests {
         let rewards = script.rewards().expect("rewards");
         assert!(rewards.events.is_empty());
         assert_eq!(rewards.global_event, "04A_Side02_02_Encounter_01_Success");
+    }
+
+    /// The participant tracker of the yonas retreat root (Observed layout of
+    /// `enc_worldevent_99b_msq_yonasretreat`: `BaseClass1` → `m_serverFacetPtr` → the grace
+    /// period and the added event).
+    #[test]
+    fn an_encounter_root_names_its_participant_added_event() {
+        const GRACE_S: u32 = 10;
+        const ADDED: &str = "99B_MSQ_05_YonasRetreatProx_Added";
+        let facet = named(
+            "m_serverFacetPtr",
+            vec![
+                Element::with_value(PARTICIPANT_GRACE_NAME, GRACE_S.to_be_bytes().to_vec()),
+                Element::with_value(PARTICIPANT_ADDED_EVENT_NAME, ADDED.as_bytes().to_vec()),
+            ],
+        );
+        let tracker = typed(
+            named("element", vec![named("BaseClass1", vec![facet])]),
+            PARTICIPANT_TRACKER_TYPE,
+        );
+        let script = slice_script(&slice(vec![entity(
+            ENCOUNTER,
+            "Enc_WorldEvent_99B_MSQ_YonasRetreat",
+            vec![tracker],
+        )]))
+        .expect("script");
+        assert_eq!(
+            script.participant_tracker(),
+            Some(&ParticipantTracker {
+                grace_period_s: GRACE_S,
+                added_event: ADDED.to_owned(),
+            })
+        );
+        let plain =
+            slice_script(&slice(vec![entity(ENCOUNTER, "Plain", Vec::new())])).expect("script");
+        assert!(plain.participant_tracker().is_none());
     }
 
     /// The trigger sources of the open world events: a prefab spawn randomizer's counts (the

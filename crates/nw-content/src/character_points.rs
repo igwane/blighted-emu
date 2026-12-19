@@ -78,6 +78,9 @@ const CLIENT_ABILITY_TABLE_ORDER: [u32; 29] = [
 /// The start of a territory standing bonus pool id; the territory id follows
 /// (`TerritoryRankBonus_2`).
 const TERRITORY_POOL_PREFIX: &str = "TerritoryRankBonus_";
+/// The `CategoricalProgressionRankData` table of every territory standing (`RankTableId` of each
+/// territory's `CategoricalProgressionData` row, build 25810808).
+const TERRITORY_STANDING_RANK_TABLE: &str = "Territory_Standing";
 /// The territory standing bonus that raises the character experience gained in its territory
 /// (`ProgressionPointData` `TerritoryBonusCategory` `GainXP`).
 pub const TERRITORY_EXPERIENCE_BONUS: &str = "TB_GainXP";
@@ -213,6 +216,9 @@ pub struct CharacterPoints {
     territory_pools: BTreeMap<u32, TerritoryPool>,
     /// The territory standing bonuses, by CRC.
     territory_bonuses: BTreeMap<u32, TerritoryBonus>,
+    /// The bonuses each territory standing rank offers (`AvailableProgressionPoint1` to `4`), by
+    /// rank: a pool's next point picks one bonus of the row of its next unclaimed level.
+    territory_offers: BTreeMap<u16, BTreeSet<u32>>,
 }
 
 /// One `ProgressionPointData` row, as [`CharacterPoints::build`] takes it.
@@ -324,6 +330,28 @@ impl CharacterPoints {
                     required_rank: row.required_categorical_progression_level,
                 }),
         )
+        .with_territory_offers(
+            tables
+                .categorical_progression_rank_data
+                .iter()
+                .filter(|table| {
+                    table
+                        .unique_id
+                        .eq_ignore_ascii_case(TERRITORY_STANDING_RANK_TABLE)
+                })
+                .flat_map(|table| &table.rows)
+                .map(|row| {
+                    (
+                        row.rank,
+                        [
+                            row.available_progression_point1.as_deref(),
+                            row.available_progression_point2.as_deref(),
+                            row.available_progression_point3.as_deref(),
+                            row.available_progression_point4.as_deref(),
+                        ],
+                    )
+                }),
+        )
     }
 
     /// These rules with the territory standing bonus `pools` (`ProgressionPoolId`, `PointCap`,
@@ -375,6 +403,36 @@ impl CharacterPoints {
     /// The territory standing bonus whose wire id is `crc`.
     pub fn territory_bonus(&self, crc: u32) -> Option<&TerritoryBonus> {
         self.territory_bonuses.get(&crc)
+    }
+
+    /// Whether territory standing rank `rank` offers bonus `crc`. Observed (retail `MSQ10-lv40`
+    /// at 1,289 s): territory 2 at rank 8 spent its 8 points on `TB_GainXP`, `TB_GainStorage`,
+    /// `TB_GainGatherRate`, `TB_GainXP`, `TB_GainGatherRate`, `TB_GainXP`, `TB_GainGatherRate`
+    /// and `TB_GainXP`: one bonus of each of the rows 0 to 7 in turn, where rank 8's own row
+    /// offers neither `TB_GainXP` nor `TB_GainStorage`.
+    pub fn territory_rank_offers(&self, rank: u16, crc: u32) -> bool {
+        self.territory_offers
+            .get(&rank)
+            .is_some_and(|offers| offers.contains(&crc))
+    }
+
+    /// These rules with the bonuses each territory standing rank offers: `rows` are the `Rank`
+    /// and the `AvailableProgressionPoint1` to `4` cells of the territory standing rank table.
+    #[must_use]
+    pub fn with_territory_offers<'a>(
+        mut self,
+        rows: impl IntoIterator<Item = (i64, [Option<&'a str>; 4])>,
+    ) -> Self {
+        self.territory_offers = rows
+            .into_iter()
+            .map(|(rank, offers)| {
+                (
+                    small(rank),
+                    offers.into_iter().flatten().map(lowercase_crc32).collect(),
+                )
+            })
+            .collect();
+        self
     }
 
     /// These rules with the Constitution `rows` (`Level`, `Health`); a negative cell is 0.
@@ -486,6 +544,7 @@ impl CharacterPoints {
             constitution_health: BTreeMap::new(),
             territory_pools: BTreeMap::new(),
             territory_bonuses: BTreeMap::new(),
+            territory_offers: BTreeMap::new(),
         }
     }
 
@@ -779,6 +838,62 @@ pub(crate) mod tests {
             "a weapon pool"
         );
         assert_eq!(rules.territory_bonus(lowercase_crc32(UPGRADE)), None);
+    }
+
+    #[test]
+    fn each_standing_rank_offers_the_bonuses_of_its_row() {
+        /// The retail rows (build 25810808) of ranks 0 and 1 of `Territory_Standing`.
+        const RANK_0: [Option<&str>; 4] = [
+            Some("TB_GainStanding"),
+            Some("TB_GainXP"),
+            Some("TB_GainGatherRate"),
+            Some("TB_PurchaseHouse"),
+        ];
+        const RANK_1: [Option<&str>; 4] = [
+            Some("TB_TaxStations"),
+            Some("TB_TaxTradingPost"),
+            Some("TB_GainStorage"),
+            Some("TB_PurchaseHouse"),
+        ];
+        /// The last rank (300) offers nothing.
+        const TOP_RANK: i64 = 300;
+        let rules = CharacterPoints::default().with_territory_offers([
+            (0, RANK_0),
+            (1, RANK_1),
+            (TOP_RANK, [None; 4]),
+        ]);
+        let storage = lowercase_crc32("TB_GainStorage");
+        let house = lowercase_crc32("TB_PurchaseHouse");
+        assert!(
+            !rules.territory_rank_offers(0, storage),
+            "rank 0 has no storage"
+        );
+        assert!(rules.territory_rank_offers(1, storage));
+        assert!(rules.territory_rank_offers(0, house));
+        assert!(rules.territory_rank_offers(1, house));
+        assert!(!rules.territory_rank_offers(300, house), "the last rank");
+        assert!(
+            !rules.territory_rank_offers(2, house),
+            "a rank without a row"
+        );
+    }
+
+    /// The content bundle's `Territory_Standing` rows reach the rules.
+    #[test]
+    fn the_bundle_s_standing_ranks_offer_their_retail_rows() {
+        const LAST_RANK: u16 = 300;
+        let bundle = crate::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");
+        let rules = CharacterPoints::of_tables(&bundle.tables);
+        let offers = |rank, id: &str| rules.territory_rank_offers(rank, lowercase_crc32(id));
+        assert!(offers(0, "TB_GainXP"));
+        assert!(!offers(0, "TB_GainStorage"));
+        assert!(offers(1, "TB_GainStorage"));
+        assert!(!offers(1, "TB_GainXP"));
+        assert!(offers(LAST_RANK - 1, "TB_PurchaseHouse"));
+        assert!(
+            !offers(LAST_RANK, "TB_PurchaseHouse"),
+            "the last rank offers nothing"
+        );
     }
 
     #[test]

@@ -643,12 +643,21 @@ mod infra_tests {
                     mana_milli: 50_000,
                     stamina_milli: 72_500,
                 }),
-                ability_cooldowns: vec![crate::SavedAbilityCooldown {
-                    ability: 0x5e1c_77a0,
-                    key: 1,
-                    start_us: 846_118_000_000_000,
-                    end_us: 846_118_015_000_000,
-                }],
+                ability_cooldowns: vec![
+                    crate::SavedAbilityCooldown {
+                        ability: 0x5e1c_77a0,
+                        key: 1,
+                        start_us: 846_118_000_000_000,
+                        end_us: 846_118_015_000_000,
+                    },
+                    // A Power Shot load: a cooldown with no end.
+                    crate::SavedAbilityCooldown {
+                        ability: 0x7a3d_1c55,
+                        key: 2,
+                        start_us: 846_118_004_000_000,
+                        end_us: crate::ENDLESS_COOLDOWN_END_US,
+                    },
+                ],
                 pvp_wanted: true,
                 cyclic_turns: BTreeMap::from([("puzzlestone_a".to_owned(), 3)]),
                 fishing_bait: Some("FishingBaitT2".to_owned()),

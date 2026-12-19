@@ -8,22 +8,30 @@
 //!    before the window (R3: our client context), our 6310 with the last recorded 6745 (R3: our
 //!    sequence), and after the first own state that follows our `ClientAddEntryMsg` the last
 //!    recorded 4248 (R1). The sim takes the player into the game on a 4248 only
-//!    (`bins/sim/src/server.rs` `says_in_game`). An answer the ledger does not hold is held.
-//! 2. Setup. The GM lines ([`crate::setup`]), one each [`GM_LINE_GAP_MS`], through the chat
+//!    (`bins/sim/src/server.rs` `says_in_game`). A 4248 is its header alone, so a ledger
+//!    without one (a capture that began after the login) gets ours. Any other answer the
+//!    ledger does not hold is held.
+//! 2. Setup. First a `!takeoff` and a `!take` per slot we wear that retail does not list
+//!    ([`crate::setup::StartReader::unlisted_worn_lines`]), one `!take` per bag stack
+//!    ([`crate::setup::StartReader::bag_take_lines`]),
+//!    then the GM lines ([`crate::setup`]), one each [`GM_LINE_GAP_MS`], through the chat
 //!    call of the client (`ChatCall::Send` on the area channel): the GM prefix works on any
-//!    channel.
-//! 3. Settle. [`SETTLE_MS`] with no send of ours, then the precheck
-//!    ([`crate::setup::StartReader::differences`]).
+//!    channel. Then, [`GM_LINE_GAP_MS`] later, the recorded input of the lead-in
+//!    ([`crate::window::lead_in`]).
+//! 3. Settle. [`SETTLE_MS`] in which the bot plays retail's recorded inputs of the
+//!    [`SETTLE_MS`] before the window at their recorded offsets ([`crate::window::settle_inputs`]):
+//!    our server steps the player on its inputs, and the window starts settled, so these are
+//!    retail's inputs at rest. Then the precheck ([`crate::setup::StartReader::precheck`]).
 //! 4. Window. Each planned message at its recorded offset after the bot's zero, on its recorded
-//!    channel with its recorded reliable flag, with `RepClient::send_raw` only.
+//!    channel with its recorded reliable flag, with [`Outbox::send_raw`] only.
 //! 5. Trail. [`TRAIL_MS`] for the server's answers, then the bot closes the connection.
 
 use nw_capture::{CLIENT_TO_SERVER, RawMessage};
 use nw_carrier::MESSAGE_CHANNEL;
 use nw_messages::client_options::ACK_PHASING_TYPE_INDEX;
 use nw_messages::facet::{
-    ACK_LEVEL_INFO_TYPE_INDEX, SET_INPUTS_THROTTLED_TYPE_INDEX, TIME_SYNC_REQUEST_TYPE_INDEX,
-    UPDATE_PHASING_TYPE_INDEX,
+    ACK_LEVEL_INFO_TYPE_INDEX, ClientFacetMsg, SET_INPUTS_THROTTLED_TYPE_INDEX,
+    TIME_SYNC_REQUEST_TYPE_INDEX, UPDATE_PHASING_TYPE_INDEX, component,
 };
 use nw_messages::social::{CHAT_COMPONENT, ChatCall, ChatChannel, SOCIAL_CHILD};
 use nw_messages::{
@@ -42,15 +50,29 @@ use thiserror::Error;
 use crate::judge::Window;
 use crate::report::{EchoValue, Held, RunNotes};
 use crate::setup::StartReader;
-use crate::window::{PlannedSend, Reject, SendKind, WindowPlan};
+use crate::tree::{TreeCall, tree_calls};
+use crate::window::{PlannedSend, Reject, SendKind, WindowPlan, lead_in, settle_inputs};
 
-/// Quiet time after the last GM line before the precheck (design 2.4).
+/// The time after the setup before the precheck (design 2.4), in which retail's recorded
+/// inputs of the same time before the window play.
 pub const SETTLE_MS: u64 = 2_000;
+/// The longest wait after [`SETTLE_MS`] for a server tick, on which the window starts
+/// ([`window_starts`]): three ticks at 30 Hz, more than one 34 ms offline tick.
+pub const SERVER_TICK_WAIT_MS: u64 = 100;
 /// Time after the last planned send for the server's answers before the bot closes (my
 /// choice: the same as [`SETTLE_MS`]). The judged windows end this long after the last input.
 pub const TRAIL_MS: u64 = SETTLE_MS;
 /// Time between two GM lines (my choice: each command's answers come before the next one).
 pub const GM_LINE_GAP_MS: u64 = 500;
+/// Time between two tree passes ([`crate::tree::tree_calls`]); my choice: twice a GM line's, so
+/// the state changes of a pass's calls come before the next pass reads them.
+pub const TREE_PASS_MS: u64 = 2 * GM_LINE_GAP_MS;
+/// The most tree passes (my choice: a reset, one pass for each row of the deepest tree, the
+/// keys); the passes stop sooner when a pass would send what the one before it sent.
+pub const MAX_TREE_PASSES: u64 = 10;
+/// The azoth a pass with a tree reset sets first: the currency's top (`Azoth_Currency` rank cap
+/// 2500, data 25810808); one reset at rank 20 costs 50 (`AzothRespecCost`).
+const RESPEC_AZOTH: u32 = 2_500;
 
 /// Why a window cannot become a script.
 #[derive(Debug, Error)]
@@ -110,11 +132,16 @@ pub struct Script {
     pub answers: LoginAnswers,
     /// The retail start, for the precheck.
     pub retail_start: StartReader,
+    /// The recorded input sent after the GM lines, when there is one ([`lead_in`]).
+    pub lead_in: Vec<PlannedSend>,
+    /// The recorded inputs sent in the settle ([`settle_inputs`]).
+    pub settle: Vec<PlannedSend>,
 }
 
 impl Script {
     /// The script of `window` of one retail connection (`messages` in ledger order; `states`,
-    /// its own states).
+    /// its own states; `slots`, a start of the same character whose slot lists fill the ones the
+    /// connection did not send whole, [`StartReader::with_slots_of`]).
     ///
     /// # Errors
     ///
@@ -123,12 +150,27 @@ impl Script {
         messages: &[RawMessage],
         window: Window,
         states: &[OwnState],
+        slots: Option<&StartReader>,
     ) -> Result<Self, ScriptError> {
         let plan = WindowPlan::of(messages, window, states).map_err(ScriptError::Window)?;
         let retail_entity = own_entity(messages)?;
-        let retail_start = StartReader::read(messages, window.from_ms);
+        let retail_start = StartReader::read(messages, window.from_ms).with_slots_of(slots);
         let setup = retail_start.setup();
+        // The settle plays retail's inputs of the `SETTLE_MS` before the window, its weapon
+        // and sheathe presses too: the lead-in sets the weapon retail held when they start.
+        let settle_from_ms = window.from_ms.saturating_sub(SETTLE_MS);
+        let settle_start = StartReader::read(messages, settle_from_ms);
+        let lead_in = lead_in(
+            messages,
+            settle_from_ms,
+            settle_start.active_weapon(),
+            settle_start.weapon_sheathed() == Some(true),
+        )
+        .into_iter()
+        .collect();
         Ok(Self {
+            lead_in,
+            settle: settle_inputs(messages, window.from_ms, SETTLE_MS),
             answers: LoginAnswers::before(messages, plan.zero_ms),
             plan,
             retail_entity,
@@ -138,12 +180,14 @@ impl Script {
         })
     }
 
-    /// The time from the first GM line to the close: the GM lines, the settle, the window and
-    /// the trail.
+    /// The time from the first GM line to the close: the GM lines and the lead-in, the settle,
+    /// the window and the trail.
     pub fn play_ms(&self) -> u64 {
-        let lines = u64::try_from(self.gm_lines.len()).unwrap_or(u64::MAX);
+        let lines = u64::try_from(self.gm_lines.len() + self.lead_in.len()).unwrap_or(u64::MAX);
         lines.saturating_mul(GM_LINE_GAP_MS)
+            + MAX_TREE_PASSES * TREE_PASS_MS
             + SETTLE_MS
+            + SERVER_TICK_WAIT_MS
             + self.plan.window.to_ms.saturating_sub(self.plan.zero_ms)
             + TRAIL_MS
     }
@@ -176,12 +220,65 @@ pub enum SendError {
     Message(#[from] MessageError),
 }
 
+/// Where the bot's messages go: the client core's connection to a server ([`RepClient`]), or a
+/// server in the same process (an offline run).
+pub trait Outbox {
+    /// Sends one client message of `type_index` on a carrier `channel`
+    /// ([`RepClient::send_message`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepError`] when the message cannot be sent.
+    fn send_message(
+        &mut self,
+        channel: u8,
+        reliable: bool,
+        type_index: u64,
+        body: Vec<u8>,
+    ) -> Result<(), RepError>;
+
+    /// Sends `payload`, a whole framed client message, as it is ([`RepClient::send_raw`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepError`] when the message cannot be sent.
+    fn send_raw(&mut self, channel: u8, reliable: bool, payload: &[u8]) -> Result<(), RepError>;
+
+    /// Ends the connection ([`RepClient::close`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepError`] when the end cannot be sent.
+    fn close(&mut self) -> Result<(), RepError>;
+}
+
+impl Outbox for RepClient {
+    fn send_message(
+        &mut self,
+        channel: u8,
+        reliable: bool,
+        type_index: u64,
+        body: Vec<u8>,
+    ) -> Result<(), RepError> {
+        Self::send_message(self, channel, reliable, type_index, body)
+    }
+
+    fn send_raw(&mut self, channel: u8, reliable: bool, payload: &[u8]) -> Result<(), RepError> {
+        Self::send_raw(self, channel, reliable, payload)
+    }
+
+    fn close(&mut self) -> Result<(), RepError> {
+        Self::close(self)
+    }
+}
+
 /// Where a run is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Login,
     Setup { next: usize, due_ms: u64 },
-    Settle { until_ms: u64 },
+    Tree { pass: u64, due_ms: u64 },
+    Settle { from_ms: u64, next: usize },
     Window { zero_ms: u64, next: usize },
     Trail { until_ms: u64 },
     Done,
@@ -192,6 +289,7 @@ impl Phase {
         match self {
             Self::Login => "login",
             Self::Setup { .. } => "setup",
+            Self::Tree { .. } => "tree",
             Self::Settle { .. } => "settle",
             Self::Window { .. } => "window",
             Self::Trail { .. } => "trail",
@@ -201,8 +299,20 @@ impl Phase {
 
     /// Whether the window has not started: the bot answers the login only then.
     const fn before_window(self) -> bool {
-        matches!(self, Self::Login | Self::Setup { .. } | Self::Settle { .. })
+        matches!(
+            self,
+            Self::Login | Self::Setup { .. } | Self::Tree { .. } | Self::Settle { .. }
+        )
     }
+}
+
+/// Whether the window starts in a step `elapsed_ms` into the settle, `server_ticked` when a
+/// server message came in that step: on the first server tick after [`SETTLE_MS`], or at
+/// [`SERVER_TICK_WAIT_MS`] past it. The setup's length (its GM line count) then never moves the
+/// window's start against the server's ticks (our offline world ticks every 34 ms, a GM line
+/// takes [`GM_LINE_GAP_MS`]).
+const fn window_starts(elapsed_ms: u64, server_ticked: bool) -> bool {
+    elapsed_ms >= SETTLE_MS && (server_ticked || elapsed_ms >= SETTLE_MS + SERVER_TICK_WAIT_MS)
 }
 
 /// The bot's run of one script.
@@ -218,6 +328,8 @@ pub struct Player {
     phasing_ack_due: bool,
     phasing_sequence: Option<u8>,
     phase: Phase,
+    /// The calls of the last tree pass.
+    tree_sent: Vec<TreeCall>,
     notes: RunNotes,
 }
 
@@ -239,6 +351,7 @@ impl Player {
             phasing_ack_due: false,
             phasing_sequence: None,
             phase: Phase::Login,
+            tree_sent: Vec::new(),
             notes,
         }
     }
@@ -251,17 +364,18 @@ impl Player {
     /// Returns [`SendError`] when the client refuses a message or a chat call does not encode.
     pub fn tick(
         &mut self,
-        client: &mut RepClient,
+        client: &mut impl Outbox,
         received: Vec<Received>,
         now_ms: u64,
     ) -> Result<(), SendError> {
+        let server_ticked = !received.is_empty();
         for message in received {
             self.take(&message.envelope, now_ms);
         }
         if self.phase.before_window() {
             self.answer_login(client)?;
         }
-        self.step(client, now_ms)
+        self.step(client, now_ms, server_ticked)
     }
 
     /// Whether the run closed its connection after the trail.
@@ -340,7 +454,7 @@ impl Player {
     }
 
     /// Sends the login answers that are due.
-    fn answer_login(&mut self, client: &mut RepClient) -> Result<(), SendError> {
+    fn answer_login(&mut self, client: &mut impl Outbox) -> Result<(), SendError> {
         let Some(identity) = self.identity() else {
             return Ok(());
         };
@@ -365,9 +479,25 @@ impl Player {
                     let sent = rewrite_own_entity(&answer.payload, identity);
                     self.send_or_hold(client, &answer, TIME_SYNC_REQUEST_TYPE_INDEX, sent)?;
                 }
-                None => self.hold_missing(TIME_SYNC_REQUEST_TYPE_INDEX),
+                None => self.send_time_sync(client, identity.to)?,
             }
         }
+        Ok(())
+    }
+
+    /// Sends our 4248 for the own entity `entity`: the ledger holds none, and the call has no
+    /// field but its header.
+    fn send_time_sync(&mut self, client: &mut impl Outbox, entity: u64) -> Result<(), SendError> {
+        let call = ClientFacetMsg::TimeSyncRequest {
+            header: FacetHeader {
+                target: entity.wrapping_add(component::TIME),
+                entity,
+            },
+        };
+        client.send_message(MESSAGE_CHANNEL, true, call.type_index(), call.encode()?)?;
+        self.notes
+            .notes
+            .push("the ledger holds no 4248: ours was sent".to_owned());
         Ok(())
     }
 
@@ -375,7 +505,7 @@ impl Player {
     /// not known), or holds it.
     fn send_echo(
         &mut self,
-        client: &mut RepClient,
+        client: &mut impl Outbox,
         answer: Option<RawMessage>,
         type_index: u64,
         echo: impl FnOnce(&[u8]) -> Option<Result<Echoed, RewriteError>>,
@@ -407,7 +537,7 @@ impl Player {
     /// Sends `sent` on the channel of `recorded`, or holds it with the rewrite error.
     fn send_or_hold(
         &mut self,
-        client: &mut RepClient,
+        client: &mut impl Outbox,
         recorded: &RawMessage,
         type_index: u64,
         sent: Result<Vec<u8>, RewriteError>,
@@ -436,41 +566,77 @@ impl Player {
     }
 
     /// Moves the run on at `now_ms`.
-    fn step(&mut self, client: &mut RepClient, now_ms: u64) -> Result<(), SendError> {
+    fn step(
+        &mut self,
+        client: &mut impl Outbox,
+        now_ms: u64,
+        server_ticked: bool,
+    ) -> Result<(), SendError> {
         match self.phase {
             Phase::Login => {
                 if self.entity.is_some() && !self.time_sync_due && self.ours.own_states() > 0 {
+                    let mut clear = self.ours.unlisted_worn_lines(&self.script.retail_start);
+                    clear.extend(self.ours.bag_take_lines());
+                    self.script.gm_lines.splice(0..0, clear);
                     self.phase = Phase::Setup {
                         next: 0,
                         due_ms: now_ms,
                     };
                 }
             }
-            Phase::Setup { next, due_ms } => match self.script.gm_lines.get(next) {
-                Some(_) if now_ms < due_ms => {}
-                Some(line) => {
-                    let line = line.clone();
+            Phase::Setup { due_ms, .. } if now_ms < due_ms => {}
+            Phase::Setup { next, .. } => {
+                let lines = self.script.gm_lines.len();
+                let lead_in = &self.script.lead_in;
+                if let Some(line) = self.script.gm_lines.get(next).cloned() {
                     self.say(client, &line)?;
                     self.notes.gm_lines.push(line);
-                    self.phase = if next + 1 < self.script.gm_lines.len() {
-                        Phase::Setup {
-                            next: next + 1,
-                            due_ms: now_ms + GM_LINE_GAP_MS,
-                        }
-                    } else {
-                        Phase::Settle {
-                            until_ms: now_ms + SETTLE_MS,
-                        }
-                    };
+                } else if let Some(send) = next.checked_sub(lines).and_then(|at| lead_in.get(at)) {
+                    let send = send.clone();
+                    self.send_planned(client, &send)?;
+                    self.notes.lead_in.push(send.record);
                 }
-                None => {
-                    self.phase = Phase::Settle {
-                        until_ms: now_ms + SETTLE_MS,
-                    };
+                let more = next + 1 < lines + self.script.lead_in.len();
+                self.phase = if more {
+                    Phase::Setup {
+                        next: next + 1,
+                        due_ms: now_ms + GM_LINE_GAP_MS,
+                    }
+                } else {
+                    Phase::Tree {
+                        pass: 0,
+                        due_ms: now_ms + GM_LINE_GAP_MS,
+                    }
+                };
+            }
+            Phase::Tree { due_ms, .. } if now_ms < due_ms => {}
+            Phase::Tree { pass, .. } => {
+                self.phase = if self.tree_pass(client, pass)? {
+                    Phase::Tree {
+                        pass: pass + 1,
+                        due_ms: now_ms + TREE_PASS_MS,
+                    }
+                } else {
+                    Phase::Settle {
+                        from_ms: now_ms,
+                        next: 0,
+                    }
+                };
+            }
+            Phase::Settle { from_ms, mut next } => {
+                let elapsed = now_ms.saturating_sub(from_ms);
+                while let Some(send) = self
+                    .script
+                    .settle
+                    .get(next)
+                    .filter(|send| send.offset_ms <= elapsed)
+                    .cloned()
+                {
+                    self.send_planned(client, &send)?;
+                    next += 1;
                 }
-            },
-            Phase::Settle { until_ms } => {
-                if now_ms >= until_ms {
+                self.phase = Phase::Settle { from_ms, next };
+                if window_starts(elapsed, server_ticked) {
                     let precheck = self.script.retail_start.precheck(&self.ours);
                     self.notes.start_differs = precheck.differs;
                     self.notes.start_notes = precheck.notes;
@@ -495,7 +661,7 @@ impl Player {
     }
 
     /// Sends one GM line in the area chat.
-    fn say(&self, client: &mut RepClient, line: &str) -> Result<(), SendError> {
+    fn say(&self, client: &mut impl Outbox, line: &str) -> Result<(), SendError> {
         let Some(entity) = self.entity else {
             return Ok(());
         };
@@ -517,8 +683,53 @@ impl Player {
         Ok(())
     }
 
+    /// Sends tree pass `pass`: the calls that bring our trees to retail's start. Returns whether
+    /// a pass after it is due; a pass that would send the calls of the one before it, or one
+    /// past [`MAX_TREE_PASSES`], ends the passes with a note of what is left.
+    fn tree_pass(&mut self, client: &mut impl Outbox, pass: u64) -> Result<bool, SendError> {
+        let Some(entity) = self.entity else {
+            return Ok(false);
+        };
+        let calls = match tree_calls(self.script.retail_start.tree(), self.ours.tree()) {
+            Ok(calls) => calls,
+            Err(gap) => {
+                self.notes.notes.push(format!("tree: no calls: {gap:?}"));
+                return Ok(false);
+            }
+        };
+        if calls.is_empty() {
+            return Ok(false);
+        }
+        if calls == self.tree_sent || pass >= MAX_TREE_PASSES {
+            self.notes
+                .cannot_yet
+                .push(format!("weapon trees: our server did not take {calls:?}"));
+            return Ok(false);
+        }
+        if calls
+            .iter()
+            .any(|call| matches!(call, TreeCall::Respec { .. }))
+        {
+            let line = format!("!azoth {RESPEC_AZOTH}");
+            self.say(client, &line)?;
+            self.notes.gm_lines.push(line);
+        }
+        for call in &calls {
+            let message = call.message(entity);
+            client.send_message(
+                MESSAGE_CHANNEL,
+                true,
+                message.type_index(),
+                message.encode(),
+            )?;
+            self.notes.tree_calls.push(format!("{call:?}"));
+        }
+        self.tree_sent = calls;
+        Ok(true)
+    }
+
     /// Sends the planned messages that are due at `now_ms`.
-    fn play(&mut self, client: &mut RepClient, now_ms: u64) -> Result<(), SendError> {
+    fn play(&mut self, client: &mut impl Outbox, now_ms: u64) -> Result<(), SendError> {
         let Phase::Window { zero_ms, mut next } = self.phase else {
             return Ok(());
         };
@@ -547,7 +758,7 @@ impl Player {
     /// Sends one planned message, or holds it.
     fn send_planned(
         &mut self,
-        client: &mut RepClient,
+        client: &mut impl Outbox,
         send: &PlannedSend,
     ) -> Result<(), SendError> {
         let Some(identity) = self.identity() else {
@@ -622,7 +833,6 @@ mod tests {
     use nw_capture::{LedgerWriter, connection_messages, connections};
     use nw_common::time::unix_ms;
     use nw_dtls::DtlsClientConfig;
-    use nw_messages::facet::component;
     use nw_messages::social::chat::SEND_CHAT_MESSAGE_TYPE_INDEX;
     use nw_messages::{RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX, REPLICATED_STATE_BUNDLE_TYPE_INDEX};
     use nw_reflect::{
@@ -683,10 +893,17 @@ mod tests {
     /// A retail connection: the login, a recorded 4248, then the window: two inputs in one
     /// datagram, one more input, and a phasing ack.
     fn retail() -> (Vec<RawMessage>, Window, Vec<OwnState>) {
+        retail_with(&[time_sync_envelope(ENTITY)])
+    }
+
+    /// [`retail`] with the client messages `login` before the window.
+    fn retail_with(login: &[Vec<u8>]) -> (Vec<RawMessage>, Window, Vec<OwnState>) {
         let mut ledger = TestLedger::default();
+        ledger.server(&[add_entry_envelope(ENTITY), state().bundle_envelope()]);
+        if !login.is_empty() {
+            ledger.client(&SESSION, login);
+        }
         ledger
-            .server(&[add_entry_envelope(ENTITY), state().bundle_envelope()])
-            .client(&SESSION, &[time_sync_envelope(ENTITY)])
             .client(&SESSION, &[input_envelope(ENTITY), input_envelope(ENTITY)])
             .client(&SESSION, &[input_envelope(ENTITY)])
             .client(&SESSION, &[phasing_ack_envelope(ENTITY)]);
@@ -695,13 +912,14 @@ mod tests {
         let messages = connection_messages(&bytes, span.id)
             .expect("messages")
             .messages;
+        let first_input = usize::from(!login.is_empty());
         let clients: Vec<u64> = messages
             .iter()
             .filter(|message| message.direction == CLIENT_TO_SERVER)
             .map(|message| message.time_ms)
             .collect();
         let window = Window {
-            from_ms: clients[1],
+            from_ms: clients[first_input],
             to_ms: clients[clients.len() - 1],
         };
         let states = own_states(&messages).states;
@@ -709,9 +927,25 @@ mod tests {
     }
 
     #[test]
+    fn the_window_starts_on_the_first_server_tick_after_the_settle() {
+        assert!(!window_starts(SETTLE_MS - 1, true), "inside the settle");
+        assert!(!window_starts(SETTLE_MS, false), "no server tick yet");
+        assert!(window_starts(SETTLE_MS, true));
+        assert!(window_starts(SETTLE_MS + 1, true));
+        assert!(
+            !window_starts(SETTLE_MS + SERVER_TICK_WAIT_MS - 1, false),
+            "still waiting"
+        );
+        assert!(
+            window_starts(SETTLE_MS + SERVER_TICK_WAIT_MS, false),
+            "a silent server: the wait ends"
+        );
+    }
+
+    #[test]
     fn the_login_answers_are_the_last_recorded_before_the_window() {
         let (messages, window, states) = retail();
-        let script = Script::of(&messages, window, &states).expect("script");
+        let script = Script::of(&messages, window, &states, None).expect("script");
         assert!(script.answers.time_sync.is_some());
         assert_eq!(script.answers.level_ack, None);
         assert_eq!(
@@ -760,12 +994,9 @@ mod tests {
     /// Design 5.4: the bot's own ledger, read again, holds the planned messages in order, with
     /// the recorded channel and reliable flag, each within one tick of its offset; the messages
     /// of one recorded datagram leave in one datagram.
-    #[test]
-    fn the_bot_sends_the_window_as_planned() {
-        let (messages, window, states) = retail();
-        let mut script = Script::of(&messages, window, &states).expect("script");
-        script.gm_lines = vec![GM_LINE.to_owned()];
-        let plan = script.plan.clone();
+    /// Plays `script` against the test server until the run ends: its notes, the message types
+    /// the server saw, and the bot's own ledger.
+    fn play(script: Script) -> (RunNotes, Vec<u64>, SharedBuffer) {
         let mut player = Player::new(script);
         let ledger = SharedBuffer::default();
         let config = DtlsClientConfig::new(&IDENTITY.certificate_pem).expect("client config");
@@ -811,7 +1042,16 @@ mod tests {
                 server.receive(clock(), &datagram);
             }
         }
-        let notes = player.into_notes();
+        (player.into_notes(), seen, ledger)
+    }
+
+    #[test]
+    fn the_bot_sends_the_window_as_planned() {
+        let (messages, window, states) = retail();
+        let mut script = Script::of(&messages, window, &states, None).expect("script");
+        script.gm_lines = vec![GM_LINE.to_owned()];
+        let plan = script.plan.clone();
+        let (notes, seen, ledger) = play(script);
         let zero_ms = notes.zero_ms.expect("played");
         assert_eq!(notes.gm_lines, [GM_LINE]);
         assert_eq!(notes.sent, plan.sends.len());
@@ -886,6 +1126,45 @@ mod tests {
         assert_eq!(
             sent[0].record, sent[1].record,
             "the two inputs of one recorded datagram leave in one datagram"
+        );
+    }
+
+    /// A capture that began after the login holds no 4248: the bot sends ours, and our server
+    /// takes the player into the game.
+    #[test]
+    fn a_ledger_without_a_time_sync_request_gets_ours() {
+        let (messages, window, states) = retail_with(&[]);
+        let script = Script::of(&messages, window, &states, None).expect("script");
+        assert_eq!(script.answers.time_sync, None);
+        let (notes, seen, ledger) = play(script);
+        assert!(seen.contains(&TIME_SYNC_REQUEST_TYPE_INDEX));
+        assert!(
+            notes
+                .held
+                .iter()
+                .all(|held| held.type_index != TIME_SYNC_REQUEST_TYPE_INDEX),
+            "{:?}",
+            notes.held
+        );
+        let bytes = ledger.bytes();
+        let span = connections(&bytes).expect("connections")[0];
+        let ours = connection_messages(&bytes, span.id)
+            .expect("bot ledger")
+            .messages
+            .into_iter()
+            .filter(|message| message.direction == CLIENT_TO_SERVER)
+            .find_map(|message| match client_message(&message.payload) {
+                Ok((TIME_SYNC_REQUEST_TYPE_INDEX, body)) => Some(body),
+                _ => None,
+            })
+            .expect("our 4248");
+        assert_eq!(
+            ClientFacetMsg::decode(TIME_SYNC_REQUEST_TYPE_INDEX, &ours)
+                .expect("a facet call")
+                .expect("decodes"),
+            ClientFacetMsg::TimeSyncRequest {
+                header: main_header(component::TIME, OTHER_ENTITY),
+            }
         );
     }
 }

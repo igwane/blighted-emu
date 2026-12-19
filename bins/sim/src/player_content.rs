@@ -1118,6 +1118,9 @@ pub struct PlayerContent {
     /// The row of each variant in its variation table: a start object's card names its slice's
     /// variant by it ([`nw_content::variation_rows`]).
     pub variation_rows: nw_content::variation_rows::VariationRows,
+    /// The NPC ids of each talk name: a talk request names its NPC by the name the NPC's
+    /// variants share ([`nw_content::npc_talk_names`]).
+    pub npc_talk_names: nw_content::npc_talk_names::NpcTalkNames,
     /// The start fragment of the interaction animation of each of the level's objects (its
     /// bed, chair, rug or pet), for the player script runner's `Interaction` source
     /// ([`nw_world::interaction_animations`]); set with [`SliceAnimations`] after
@@ -2063,6 +2066,7 @@ impl PlayerContent {
             ),
             interact_tags: level_interact_tags(tables, level),
             variation_rows: nw_content::variation_rows::VariationRows::from_tables(tables),
+            npc_talk_names: nw_content::npc_talk_names::NpcTalkNames::from_tables(tables),
             interaction_animations: nw_world::interaction_animations::ObjectAnimations::default(),
             instanced_gathers: level_instanced_gathers(level),
             quest_volumes: Vec::new(),

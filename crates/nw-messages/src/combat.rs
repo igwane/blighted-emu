@@ -257,11 +257,6 @@ impl DamageDealtMsg {
     pub fn is_crit(&self) -> bool {
         u16::from_le_bytes(self.raw_2) & HIT_FLAG_CRIT != 0
     }
-
-    /// Whether the hit is marked `Headshot`.
-    pub fn is_headshot(&self) -> bool {
-        u16::from_le_bytes(self.raw_2) & HIT_FLAG_HEADSHOT != 0
-    }
 }
 
 impl DamageDealtMsg {

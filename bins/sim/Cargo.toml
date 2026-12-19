@@ -39,6 +39,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+flate2.workspace = true
 hex.workspace = true
 nw-ai = { workspace = true, features = ["test-util"] }
 nw-sim-core = { workspace = true, features = ["test-util"] }

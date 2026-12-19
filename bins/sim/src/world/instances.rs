@@ -102,7 +102,8 @@ pub(super) struct Transfer {
 /// (Observed: retail answered a 5037 with its 6776 in 39 to 124 ms, median 46 ms, in every
 /// ledger; the move after the 946 then took up to 15.1 s with no cancel, one run 61.592 s to
 /// 76.738 s). Live 2026-12-08: our 6776 waited 5.7 s for a cold instance sim, and the client
-/// cancelled the entry before its 946.
+/// cancelled the entry before its 946. The queued arena state goes with it
+/// ([`ArenaPlayer::state`]).
 const DIRECTOR_ANSWER_WAIT_MS: u64 = 124;
 
 /// An activation that waits for the director's answer.
@@ -110,8 +111,9 @@ const DIRECTOR_ANSWER_WAIT_MS: u64 = 124;
 struct DirectorWait {
     /// When it went to the director (sim ms).
     since_ms: u64,
-    /// Its client got the 6776 `Success` before the director answered.
-    answered: bool,
+    /// The Unix ns at which its client got the 6776 `Success` before the director answered
+    /// (the activation's `m_singlePlayerDungeonTime`); `None` before.
+    answered_ns: Option<u64>,
     /// Its 946 came before the director answered: the player goes in at the grant.
     enter: bool,
 }
@@ -216,11 +218,17 @@ impl ArenaPlayer {
         let solo = mode.is_some_and(|mode| mode.kind == InstanceKind::SoloTrial);
         // Retail: `isInArena` from the 946 on, cleared at the 926 before the level change.
         let in_arena = self.in_arena();
-        let queued = self.reservation.is_some() && record.stay.is_none();
+        // Retail: the queued state with the trial's state 3, time and game mode came 7 to 61 ms
+        // after each of 84 6776 `Success` answers of 78 ledgers (sweep 2026-12-17), and the 946
+        // 0.89 to 6.65 s after it. An early `Success` ([`DIRECTOR_ANSWER_WAIT_MS`]) is queued
+        // too: live 2026-12-15, the client got a `Success` with no queued state, cancelled, and
+        // sent no 946.
         let trial_time = self
             .reservation
             .as_ref()
-            .map(|reservation| reservation.activated_ns);
+            .map(|reservation| reservation.activated_ns)
+            .or_else(|| self.waiting.and_then(|wait| wait.answered_ns));
+        let queued = trial_time.is_some() && record.stay.is_none();
         let single_player_state = if !solo {
             None
         } else if record.stay.is_some() {
@@ -773,15 +781,17 @@ impl SimWorld {
     /// clients get the 6776 `Success` and the queued arena state now, as retail's, and the
     /// player goes in when the director grants the instance ([`SimWorld::instance_reply`]).
     pub(super) fn answer_slow_activations(&mut self, now_ms: u64) {
+        let answered_ns = unix_ns(self.server_ms);
         let mut query = self.world.query::<(Entity, &mut Player)>();
         let mut slow = Vec::new();
         for (entity, mut player) in query.iter_mut(&mut self.world) {
             let number = player.number;
             if let Some(wait) = &mut player.arena.waiting
-                && !wait.answered
+                && wait.answered_ns.is_none()
                 && now_ms.saturating_sub(wait.since_ms) >= DIRECTOR_ANSWER_WAIT_MS
             {
-                wait.answered = true;
+                wait.answered_ns = Some(answered_ns);
+                player.arena.touched = true;
                 slow.push((entity, number));
             }
         }
@@ -829,7 +839,9 @@ impl SimWorld {
                     sim,
                     phase,
                     crc,
-                    activated_ns,
+                    // The time its client got with an early `Success` stays (retail: the
+                    // queued state's time is the one inside, Lost Legacy 135.343 and 138.690 s).
+                    activated_ns: wait.answered_ns.unwrap_or(activated_ns),
                     mutation_difficulty,
                     arena: None,
                 });
@@ -848,7 +860,7 @@ impl SimWorld {
         };
         // A client that got its `Success` early gets a refusal (Inferred: retail's answer to a
         // later failure is Unknown) and the arena state without the queue.
-        if !wait.answered || response != ActivateResponse::Success {
+        if wait.answered_ns.is_none() || response != ActivateResponse::Success {
             self.answer_activation(entity, number, response);
         }
         self.push_arena_change(entity);
@@ -1243,7 +1255,10 @@ impl SimWorld {
         let mode = match (&player.arena.reservation, &player.arena.record.stay) {
             (_, Some(stay)) => content.instances.by_id(&stay.game_mode),
             (Some(reservation), None) => content.instances.by_crc(reservation.crc),
-            (None, None) => None,
+            (None, None) => player
+                .arena
+                .queued_game_mode()
+                .and_then(|crc| content.instances.by_crc(crc)),
         };
         let Some(change) = player.arena.change(mode) else {
             return;
@@ -2162,9 +2177,18 @@ pub(super) mod tests {
         assert_eq!(stay.instance, DOOR_INSTANCE);
     }
 
+    /// The arena state the client of `PLAYER` has.
+    fn shown_arena(open: &mut SimWorld) -> PlayerArenaState {
+        let entity = open.player_by_number(PLAYER).expect("player");
+        let player = open.world.get::<Player>(entity).expect("player");
+        player.arena.shown.clone().expect("a state went out")
+    }
+
     /// A director that answers slowly (a cold instance sim): the client gets its `Success` after
-    /// [`DIRECTOR_ANSWER_WAIT_MS`], as retail's, its 946 waits, and the grant takes the player
-    /// in with no second `Success`.
+    /// [`DIRECTOR_ANSWER_WAIT_MS`], as retail's, with the queued state of the trial (state 3, its
+    /// time and game mode), its 946 waits, and the grant takes the player in with no second
+    /// `Success` and the same trial time. Live 2026-12-15 (`QuestGawain`): the early `Success`
+    /// came with no queued state, and the client sent no 946.
     #[test]
     fn a_slow_director_answer_activates_at_once_and_the_grant_takes_the_waiting_946_in() {
         use crate::world::tests::NOW;
@@ -2176,6 +2200,15 @@ pub(super) mod tests {
         assert!(!activated(&arena_messages(&mut open, early)));
         let answered = NOW + DIRECTOR_ANSWER_WAIT_MS;
         assert!(activated(&arena_messages(&mut open, answered)));
+        let queued = shown_arena(&mut open);
+        assert_eq!(queued.queued, Some(true));
+        assert_eq!(
+            queued.single_player_state,
+            Some(nw_messages::arena::SINGLE_PLAYER_ACTIVATED)
+        );
+        assert_eq!(queued.game_mode_index, Some(TRIAL_INDEX));
+        let trial_time = queued.single_player_time_ns;
+        assert!(trial_time.is_some(), "{queued:?}");
         let header = SimWorld::arena_header(PLAYER);
         let who = crate::world::tests::connection(PLAYER);
         open.arena_call(
@@ -2190,6 +2223,19 @@ pub(super) mod tests {
         assert!(
             !activated(&arena_messages(&mut open, granted)),
             "one Success only"
+        );
+        let entity = open.player_by_number(PLAYER).expect("player");
+        let reserved = open
+            .world
+            .get::<Player>(entity)
+            .expect("player")
+            .arena
+            .reservation
+            .clone();
+        assert_eq!(
+            reserved.map(|reservation| reservation.activated_ns),
+            trial_time,
+            "the grant keeps the trial time"
         );
         let entered = crate::world::tests::tick(&mut open, granted + PHASING_BEFORE_HANDOFF_MS);
         assert_eq!(entered.handoffs.len(), 1);
@@ -2222,6 +2268,11 @@ pub(super) mod tests {
         let entity = open.player_by_number(PLAYER).expect("player");
         let player = open.world.get::<Player>(entity).expect("player");
         assert!(player.arena.waiting.is_none() && player.arena.reservation.is_none());
+        assert_eq!(
+            shown_arena(&mut open).queued,
+            Some(false),
+            "the queue the early answer showed ends"
+        );
     }
 
     /// A door of a trial group the operator closed answers `ScheduledNotAvailable` and asks the

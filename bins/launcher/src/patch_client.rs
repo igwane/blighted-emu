@@ -1012,13 +1012,14 @@ fn build_patched(official: &Path, patched: &Path, aws_proxy: bool) -> Result<(),
 
 /// A file's length and whole-second modified time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileFacts {
+pub(crate) struct FileFacts {
     size: u64,
     mtime_secs: i64,
 }
 
 impl FileFacts {
-    fn of(path: &Path) -> Option<Self> {
+    /// The facts of the file at `path`, or `None` when it cannot be read.
+    pub(crate) fn of(path: &Path) -> Option<Self> {
         let meta = fs::metadata(path).ok()?;
         let mtime = meta.modified().ok()?;
         let mtime_secs = match mtime.duration_since(UNIX_EPOCH) {
@@ -1034,17 +1035,21 @@ impl FileFacts {
 
 /// The marker's record of the official and patched files at the last build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct MarkerFacts {
-    official: FileFacts,
-    patched: FileFacts,
+pub(crate) struct MarkerFacts {
+    /// The official file the copy was made from.
+    pub(crate) official: FileFacts,
+    /// The patched copy.
+    pub(crate) patched: FileFacts,
 }
 
 impl MarkerFacts {
-    fn matches(&self, official: FileFacts, patched: FileFacts) -> bool {
+    /// Whether both files are unchanged since the marker was written.
+    pub(crate) fn matches(&self, official: FileFacts, patched: FileFacts) -> bool {
         self.official == official && self.patched == patched
     }
 
-    fn write_to(&self, path: &Path) -> std::io::Result<()> {
+    /// Write the marker to `path`.
+    pub(crate) fn write_to(&self, path: &Path) -> std::io::Result<()> {
         let mut file = File::create(path)?;
         writeln!(file, "{}", self.official.size)?;
         writeln!(file, "{}", self.official.mtime_secs)?;
@@ -1053,7 +1058,8 @@ impl MarkerFacts {
         file.sync_all()
     }
 
-    fn read_from(path: &Path) -> Option<Self> {
+    /// Read the marker at `path`, or `None` when it is missing or invalid.
+    pub(crate) fn read_from(path: &Path) -> Option<Self> {
         let text = fs::read_to_string(path).ok()?;
         let mut lines = text.lines();
         let official = FileFacts {

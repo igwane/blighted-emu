@@ -12,16 +12,20 @@
 //!
 //! The GM lines are those of the sim's chat commands (`bins/sim/src/world/gm_chat.rs`):
 //! `!level <level>` (one-based), `!wear #<item index> <slot id> <gear score>`,
-//! `!takeoff <slot id>`, `!tp <x> <y> <z>` (`f32` numbers) and `!heal` (full health).
+//! `!takeoff <slot id>`, `!tp <x> <y> <z>` (`f32` numbers), `!heal` (full health) and
+//! `!take #<item index>` (one bag stack of the item, never a worn one). Before them the bot
+//! takes off what it wears in a slot the retail start does not list, and empties its bag.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use nw_capture::{RawMessage, SERVER_TO_CLIENT};
 use nw_messages::correction::CorrectionLimits;
 use nw_messages::{
-    BodyCodec, CategoricalProgressionState, InputPosition, ItemRecord,
+    BAG_COMPONENT, BodyCodec, CategoricalProgressionState, InputPosition, ItemRecord,
     LEVEL_INFO_CHANGED_MSG_TYPE_INDEX, LevelInfoChangedMsg, MasteryEntry, MemberState,
-    PaperdollState, ProgressionState, ReplicatedList, SLAYER_LAYERS, VitalsState,
+    ON_DAMAGE_TYPE_INDEX, PaperdollState, ProgressionState, ReplicatedList, SLAYER_LAYERS,
+    SlotBits, VitalsState, paperdoll::slot,
 };
 use nw_reflect::Envelope;
 use nw_rep_client::own_state::{
@@ -29,19 +33,25 @@ use nw_rep_client::own_state::{
 };
 
 use crate::judge::distance_m;
+use crate::tree::TreeState;
+use crate::window::NONE;
 
+/// The health of a character that is down.
+const NO_HEALTH: f32 = 0.0;
 /// The one-based level of a zero-based level 0: retail sends the level only above 0
 /// (`nw_messages::progression`, `ProgressionState::login_at_level`), so a side whose server
 /// sent progression states but no level is at level 1 (Inferred).
 const FIRST_LEVEL: u32 = 1;
+/// The top weapon mastery rank: `max_rank` of all 15 weapons in the player builds table (data
+/// 25810808). Each rank gives one tree point, so at the top rank a recorded tree pick has points.
+const TOP_MASTERY_RANK: u16 = 20;
 /// Digits after the point of a place or a gap.
 const METRE_DIGITS: usize = 3;
 /// The start of a "cannot yet" line.
 pub const CANNOT_YET: &str = "cannot yet: ";
 
 /// The setup items that no GM line matches, whatever the ledger holds (design 2.3).
-const NO_GM_COMMAND: [&str; 3] = [
-    "tree picks and pool points (3681, 185): no GM command",
+const NO_GM_COMMAND: [&str; 2] = [
     "attributes (129): no GM command",
     "stamina, mana, stance and slayer layers: no GM command; the precheck compares the layers",
 ];
@@ -69,59 +79,94 @@ pub struct LevelMap {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Masteries {
     seen: bool,
-    ids: Vec<u32>,
-    ranks: Vec<u16>,
-    points: Vec<u64>,
+    ids: Kept<u32>,
+    ranks: Kept<u16>,
+    points: Kept<u64>,
 }
 
 impl Masteries {
-    fn add(&mut self, state: &CategoricalProgressionState) -> Result<(), String> {
+    fn add(&mut self, state: &CategoricalProgressionState) {
         self.seen = true;
-        apply(&mut self.ids, state.progression_ids.as_ref())?;
-        apply(&mut self.ranks, state.ranks.as_ref())?;
-        apply(&mut self.points, state.points.as_ref())
+        self.ids.apply(state.progression_ids.as_ref());
+        self.ranks.apply(state.ranks.as_ref());
+        self.points.apply(state.points.as_ref());
     }
 
-    /// The entries, when the three lists have one length.
+    /// The entries, when the three lists are known whole and have one length.
     fn entries(&self) -> Option<Vec<MasteryEntry>> {
-        (self.ids.len() == self.ranks.len() && self.ids.len() == self.points.len()).then(|| {
-            self.ids
-                .iter()
-                .zip(&self.ranks)
-                .zip(&self.points)
-                .map(|((id, rank), points)| MasteryEntry {
-                    progression_id: *id,
-                    rank: *rank,
-                    points: *points,
+        let (ids, ranks, points) = (self.ids.whole()?, self.ranks.whole()?, self.points.whole()?);
+        (ids.len() == ranks.len() && ids.len() == points.len()).then(|| {
+            ids.into_iter()
+                .zip(ranks)
+                .zip(points)
+                .map(|((progression_id, rank), points)| MasteryEntry {
+                    progression_id,
+                    rank,
+                    points,
                 })
                 .collect()
         })
     }
 }
 
-/// `list` after `sent`: a full list replaces it, a change sets an element or appends one at the
-/// old length (`nw_messages::list_delta`).
-fn apply<T: Copy>(list: &mut Vec<T>, sent: Option<&ReplicatedList<T>>) -> Result<(), String> {
-    match sent {
-        None => {}
-        Some(ReplicatedList::Full(full)) => list.clone_from(&full.elements),
-        Some(ReplicatedList::Changes(changes)) => {
-            for change in changes {
-                let index = usize::try_from(change.index).unwrap_or(usize::MAX);
-                match index.cmp(&list.len()) {
-                    std::cmp::Ordering::Less => list[index] = change.value,
-                    std::cmp::Ordering::Equal => list.push(change.value),
-                    std::cmp::Ordering::Greater => {
-                        return Err(format!(
-                            "a list change at {index} after {} elements",
-                            list.len()
-                        ));
-                    }
+/// A replicated list as far as the ledger sent it (`nw_messages::list_delta`). A ledger that
+/// starts after the login gets changes of lists it never got in full (retail run
+/// `rapid-movement-and-weapons`: a paperdoll change at index 7 as its first list message), so
+/// an element no message sent is not known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Kept<T> {
+    pub(crate) known: BTreeMap<u32, T>,
+    /// The list length: that of the last full list, or past the highest change since.
+    pub(crate) len: u32,
+    /// Every element below `len` was sent.
+    pub(crate) whole: bool,
+}
+
+impl<T> Default for Kept<T> {
+    fn default() -> Self {
+        Self {
+            known: BTreeMap::new(),
+            len: 0,
+            whole: false,
+        }
+    }
+}
+
+impl<T: Copy> Kept<T> {
+    /// The list after `sent`: a full list replaces it, a change sets an element or appends one
+    /// at the old length; a change past the old length leaves the elements between unknown.
+    pub(crate) fn apply(&mut self, sent: Option<&ReplicatedList<T>>) {
+        match sent {
+            None => {}
+            Some(ReplicatedList::Full(full)) => {
+                self.known = (0..).zip(full.elements.iter().copied()).collect();
+                self.len = u32::try_from(full.elements.len()).unwrap_or(u32::MAX);
+                self.whole = true;
+            }
+            Some(ReplicatedList::Changes(changes)) => {
+                for change in changes {
+                    self.whole &= change.index <= self.len;
+                    self.len = self.len.max(change.index.saturating_add(1));
+                    self.known.insert(change.index, change.value);
                 }
             }
         }
     }
-    Ok(())
+
+    /// The element at `index`, when it was sent.
+    fn get(&self, index: u32) -> Option<T> {
+        self.known.get(&index).copied()
+    }
+
+    /// The sent elements, with their index.
+    pub(crate) fn sent(&self) -> impl Iterator<Item = (u32, T)> + '_ {
+        self.known.iter().map(|(index, value)| (*index, *value))
+    }
+
+    /// The list, when every element was sent.
+    fn whole(&self) -> Option<Vec<T>> {
+        self.whole.then(|| self.known.values().copied().collect())
+    }
 }
 
 /// The worn items, as the last paperdoll states left them: the visible slots (public child)
@@ -129,24 +174,77 @@ fn apply<T: Copy>(list: &mut Vec<T>, sent: Option<&ReplicatedList<T>>) -> Result
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Worn {
     seen: bool,
-    visible_slots: Vec<u32>,
-    visible_items: Vec<ItemRecord>,
-    hidden_slots: Vec<u32>,
-    hidden_items: Vec<ItemRecord>,
+    visible_slots: Kept<u32>,
+    visible_items: Kept<ItemRecord>,
+    hidden_slots: Kept<u32>,
+    hidden_items: Kept<ItemRecord>,
+    /// The last `sheatheMap` (public child 0).
+    sheathed: Option<SlotBits>,
+    /// The last `activeMap` (public child 2).
+    active: Option<SlotBits>,
+    /// The slot lists came from another ledger of the character ([`StartReader::with_slots_of`]).
+    slots_borrowed: bool,
+    /// The visible items this ledger never sent that came from that ledger, by index.
+    items_borrowed: Vec<u32>,
 }
 
 impl Worn {
-    fn add(&mut self, state: &PaperdollState) -> Result<(), String> {
+    fn add(&mut self, state: &PaperdollState) {
         self.seen = true;
         if let Some(owner) = &state.owner {
-            apply(&mut self.visible_items, owner.visible_items.as_ref())?;
-            apply(&mut self.hidden_slots, owner.hidden_slots.as_ref())?;
-            apply(&mut self.hidden_items, owner.hidden_items.as_ref())?;
+            self.visible_items.apply(owner.visible_items.as_ref());
+            self.hidden_slots.apply(owner.hidden_slots.as_ref());
+            self.hidden_items.apply(owner.hidden_items.as_ref());
         }
         if let Some(public) = &state.public {
-            apply(&mut self.visible_slots, public.visible_slots.as_ref())?;
+            self.visible_slots.apply(public.visible_slots.as_ref());
+            self.sheathed = public.sheathed.or(self.sheathed);
+            self.active = public.active.or(self.active);
         }
-        Ok(())
+    }
+
+    /// The visible slots whose slot id and item were both sent, with the item.
+    fn visible(&self) -> impl Iterator<Item = (u32, ItemRecord)> + '_ {
+        self.visible_slots
+            .sent()
+            .filter_map(|(index, slot_id)| Some((slot_id, self.visible_items.get(index)?)))
+    }
+
+    /// The visible slots whose item the ledger never sent.
+    fn unsent_slots(&self) -> impl Iterator<Item = u32> + '_ {
+        self.visible_slots
+            .sent()
+            .filter(|(index, _)| self.visible_items.get(*index).is_none())
+            .map(|(_, slot_id)| slot_id)
+    }
+
+    /// The visible slots that hold an item, with the item.
+    fn worn_items(&self) -> impl Iterator<Item = (u32, ItemRecord)> + '_ {
+        self.visible()
+            .filter(|(_, item)| item.item_index != NO_ITEM)
+    }
+
+    /// The first main-hand option set in the last `activeMap`, counted from 0.
+    fn active_weapon(&self) -> Option<u32> {
+        let active = self.active?;
+        (slot::MAIN_HAND_OPTION_1..=slot::MAIN_HAND_OPTION_3)
+            .find(|slot_id| {
+                let bit = SlotBits::of([*slot_id]);
+                bit.0.iter().zip(active.0).any(|(bit, set)| bit & set != 0)
+            })
+            .map(|slot_id| slot_id - slot::MAIN_HAND_OPTION_1)
+    }
+
+    /// The active weapon is in the last `sheatheMap`; `None` before both maps.
+    fn weapon_sheathed(&self) -> Option<bool> {
+        let bit = SlotBits::of([slot::MAIN_HAND_OPTION_1 + self.active_weapon()?]);
+        let sheathed = self.sheathed?;
+        Some(
+            bit.0
+                .iter()
+                .zip(sheathed.0)
+                .any(|(bit, set)| bit & set != 0),
+        )
     }
 
     /// The GM lines that dress a character as these items: per visible slot a `!wear` of its
@@ -157,15 +255,67 @@ impl Worn {
             setup.cannot("worn items: no paperdoll state before the start".to_owned());
             return;
         }
-        if self.visible_slots.len() != self.visible_items.len() {
+        if self.slots_borrowed {
+            setup.cannot(
+                "worn items: the slot ids come from another ledger of the character; its slot \
+                 order is taken as this one's (Inferred)"
+                    .to_owned(),
+            );
+        }
+        if !self.items_borrowed.is_empty() {
+            let borrowed: Vec<String> = self
+                .items_borrowed
+                .iter()
+                .filter_map(|index| {
+                    Some((
+                        self.visible_slots.get(*index)?,
+                        self.visible_items.get(*index)?,
+                    ))
+                })
+                .map(|(slot_id, item)| {
+                    format!("{ITEM_INDEX_PREFIX}{} in {slot_id}", item.item_index)
+                })
+                .collect();
+            setup.cannot(format!(
+                "worn items: {} come from another ledger of the character, which this ledger \
+                 never sent (Inferred)",
+                borrowed.join(", ")
+            ));
+        }
+        if self.visible_slots.whole
+            && self.visible_items.whole
+            && self.visible_slots.len != self.visible_items.len
+        {
             setup.cannot(format!(
                 "worn items: {} visible slots for {} items",
-                self.visible_slots.len(),
-                self.visible_items.len()
+                self.visible_slots.len, self.visible_items.len
             ));
             return;
         }
-        for (slot_id, item) in self.visible_slots.iter().zip(&self.visible_items) {
+        if !(self.visible_slots.whole && self.visible_items.whole) {
+            let no_slot: Vec<String> = self
+                .visible_items
+                .sent()
+                .filter(|(index, _)| self.visible_slots.get(*index).is_none())
+                .map(|(index, item)| format!("{ITEM_INDEX_PREFIX}{} at {index}", item.item_index))
+                .collect();
+            setup.cannot(format!(
+                "worn items: the ledger sent {} of {} visible slots before the start; the others \
+                 are taken off, so no gear of an earlier run stays; items sent without their \
+                 slot: {}",
+                self.visible().count(),
+                self.visible_slots.len.max(self.visible_items.len),
+                if no_slot.is_empty() {
+                    NONE.to_owned()
+                } else {
+                    no_slot.join(", ")
+                }
+            ));
+        }
+        for slot_id in self.unsent_slots() {
+            setup.gm_lines.push(format!("!takeoff {slot_id}"));
+        }
+        for (slot_id, item) in self.visible() {
             if item.item_index == NO_ITEM {
                 setup.gm_lines.push(format!("!takeoff {slot_id}"));
                 continue;
@@ -184,8 +334,8 @@ impl Worn {
         }
         let hidden: Vec<String> = self
             .hidden_slots
-            .iter()
-            .zip(&self.hidden_items)
+            .sent()
+            .filter_map(|(index, slot_id)| Some((slot_id, self.hidden_items.get(index)?)))
             .filter(|(_, item)| item.item_index != NO_ITEM)
             .map(|(slot_id, item)| format!("{ITEM_INDEX_PREFIX}{} in {slot_id}", item.item_index))
             .collect();
@@ -208,11 +358,46 @@ pub struct StartReader {
     health_max: Option<f32>,
     masteries: Masteries,
     worn: Worn,
+    /// The bag's slots, as the last container states of the bag left them.
+    bag: Kept<ItemRecord>,
+    /// The weapon trees and ability keys.
+    tree: TreeState,
     map: Option<LevelMap>,
     unread: Vec<Unread>,
 }
 
 impl StartReader {
+    /// This start with the slot lists of `other`, a start of the same character that has them
+    /// whole, where this ledger did not send its own whole: a ledger that starts after the login
+    /// sends only the changed items (retail run `rapid-movement-and-weapons`: items at indexes
+    /// 5 and 7, no slot id; the character's 2026-12-14 login lists slots 0, 27, 4, 3, 48, 25,
+    /// 2, 24, 1). A visible item this ledger never sent is `other`'s (Inferred: the retail run
+    /// plays sword and shield moves, and only the 12-14 login names the shield). The weapon
+    /// trees fill the same way ([`TreeState::fill_from`]).
+    #[must_use]
+    pub fn with_slots_of(mut self, other: Option<&Self>) -> Self {
+        let Some(other) = other else {
+            return self;
+        };
+        let worn = &mut self.worn;
+        if !worn.visible_slots.whole && other.worn.visible_slots.whole {
+            worn.visible_slots = other.worn.visible_slots.clone();
+            worn.slots_borrowed = true;
+        }
+        if !worn.hidden_slots.whole && other.worn.hidden_slots.whole {
+            worn.hidden_slots = other.worn.hidden_slots.clone();
+            worn.slots_borrowed = true;
+        }
+        for (index, item) in other.worn.visible_items.sent() {
+            if worn.visible_items.get(index).is_none() {
+                worn.visible_items.known.insert(index, item);
+                worn.items_borrowed.push(index);
+            }
+        }
+        self.tree.fill_from(&other.tree);
+        self
+    }
+
     /// The retail start: the server messages of `messages` (one connection, in ledger order)
     /// before `start_ms`.
     pub fn read(messages: &[RawMessage], start_ms: u64) -> Self {
@@ -257,12 +442,55 @@ impl StartReader {
             match &member.state {
                 MemberState::Progression(progression) => self.add_progression(progression),
                 MemberState::Vitals(vitals) => self.add_vitals(vitals),
-                MemberState::CategoricalProgression(state) => self.masteries.add(state)?,
-                MemberState::Paperdoll(state) => self.worn.add(state)?,
+                MemberState::CategoricalProgression(state) => self.masteries.add(state),
+                MemberState::Paperdoll(state) => self.worn.add(state),
+                MemberState::ProgressionPoints(state) => self.tree.add_points(state),
+                MemberState::Abilities(state) => self.tree.add_abilities(state),
+                MemberState::Container(state) if member.component == BAG_COMPONENT => {
+                    self.bag.apply(state.items.as_ref());
+                }
                 _ => {}
             }
         }
         self.own.add_members(record, time_ms, &members)
+    }
+
+    /// The GM lines that empty the bag: one `!take` per bag stack, in bag order (a `!take` by
+    /// item index takes one bag stack of the item, never a worn one). The bot sends them before
+    /// the setup, so the items each `!wear` puts in the bag do not pile up from run to run until
+    /// the bag weighs past the limit at which the game data stops every move (`IfEncumbered`).
+    pub fn bag_take_lines(&self) -> Vec<String> {
+        self.bag
+            .sent()
+            .map(|(_, item)| item)
+            .filter(|item| item.item_index != NO_ITEM)
+            .map(|item| format!("!take {ITEM_INDEX_PREFIX}{}", item.item_index))
+            .collect()
+    }
+
+    /// The GM lines that take off what we wear in a visible slot that `retail` does not list
+    /// (the retail setup's `!wear` and `!takeoff` lines set the listed ones): per slot a
+    /// `!takeoff`, then a `!take` of its item, which the takeoff put in the bag. An item left on
+    /// from an earlier run of another window changes the load (a shield turns the bow's
+    /// `Dodge_Roll_Fast` into `Dodge_Roll`). A slot the retail ledger did not send counts as not
+    /// listed, so each run starts from the same gear whatever the run before left on.
+    pub fn unlisted_worn_lines(&self, retail: &StartReader) -> Vec<String> {
+        let retail_slots: Vec<u32> = retail
+            .worn
+            .visible_slots
+            .sent()
+            .map(|(_, slot_id)| slot_id)
+            .collect();
+        self.worn
+            .worn_items()
+            .filter(|(slot_id, _)| !retail_slots.contains(slot_id))
+            .flat_map(|(slot_id, item)| {
+                [
+                    format!("!takeoff {slot_id}"),
+                    format!("!take {ITEM_INDEX_PREFIX}{}", item.item_index),
+                ]
+            })
+            .collect()
     }
 
     fn add_progression(&mut self, progression: &ProgressionState) {
@@ -280,6 +508,23 @@ impl StartReader {
     /// What the side has after its last own state; `None` before any.
     pub fn own(&self) -> Option<&KeptState> {
         self.own.states().last().map(|state| &state.kept)
+    }
+
+    /// The weapon trees and ability keys.
+    pub const fn tree(&self) -> &TreeState {
+        &self.tree
+    }
+
+    /// The weapon option of the last `activeMap`, counted from 0 (the main-hand option slots,
+    /// in the order of the weapon keys); `None` before a paperdoll state that sends one.
+    pub fn active_weapon(&self) -> Option<u32> {
+        self.worn.active_weapon()
+    }
+
+    /// Retail's active weapon is sheathed at the start ([`Self::active_weapon`] in the last
+    /// `sheatheMap`); `None` before both maps.
+    pub fn weapon_sheathed(&self) -> Option<bool> {
+        self.worn.weapon_sheathed()
     }
 
     /// The number of own states read.
@@ -310,6 +555,13 @@ impl StartReader {
             None => setup.cannot("level: no progression state before the start".to_owned()),
         }
         self.worn.setup(&mut setup);
+        match self.active_weapon() {
+            Some(option) => setup.cannot(format!(
+                "active weapon option {option}: no GM line sets it; the lead-in draws it with a \
+                 recorded press of its weapon key when the connection has one"
+            )),
+            None => setup.cannot("active weapon: no active map before the start".to_owned()),
+        }
         match self.own().and_then(|own| own.place) {
             Some(place) => {
                 setup
@@ -318,31 +570,61 @@ impl StartReader {
             }
             None => setup.cannot("place: no own place before the start".to_owned()),
         }
+        // `!heal` also raises a character that fell in an earlier run: a retail character that
+        // stands at the start gets it even with partial health.
         match (self.health, self.health_max) {
             (Some(health), Some(max)) if health == max => setup.gm_lines.push("!heal".to_owned()),
+            (Some(health), Some(max)) if health > NO_HEALTH => {
+                setup.gm_lines.push("!heal".to_owned());
+                setup.cannot(format!(
+                    "health {health} of {max}: `!heal` sets full health only"
+                ));
+            }
             (Some(health), Some(max)) => setup.cannot(format!(
-                "health {health} of {max}: `!heal` sets full health only"
+                "health {health} of {max}: the retail character is down at the start"
             )),
-            _ => setup.cannot("health: no vitals before the start".to_owned()),
+            // A retail ledger that sends no vitals before the start still has a character that
+            // plays the window: `!heal` raises one that an earlier run left down.
+            _ => {
+                setup.gm_lines.push("!heal".to_owned());
+                setup.cannot(
+                    "health: no vitals before the start; `!heal` sets full health".to_owned(),
+                );
+            }
         }
         match (self.masteries.seen, self.masteries.entries()) {
-            (false, _) => setup.cannot(
-                "weapon masteries: no categorical progression state before the start".to_owned(),
-            ),
+            (false, _) => {
+                setup
+                    .gm_lines
+                    .push(format!("!mastery all {TOP_MASTERY_RANK}"));
+                setup.cannot(format!(
+                    "weapon masteries: no categorical progression state before the start; every \
+                     weapon gets rank {TOP_MASTERY_RANK}, so the window's tree picks have points"
+                ));
+            }
             (true, None) => setup.cannot(
-                "weapon masteries: the id, rank and points lists differ in length".to_owned(),
+                "weapon masteries: the id, rank and points lists differ in length or were not \
+                 sent whole"
+                    .to_owned(),
             ),
+            // The ledger names each progression by its wire id; the server takes it as `0x` and
+            // hex. The rank, then the experience inside it, as retail had them.
             (true, Some(entries)) => {
                 for entry in entries {
-                    setup.cannot(format!(
-                        "progression {:#010x} rank {} points {}: `!mastery` takes the text id, \
-                         the ledger has its CRC-32 only",
-                        entry.progression_id,
-                        u32::from(entry.rank) + 1,
-                        entry.points
-                    ));
+                    let wire_id = format!("{:#010x}", entry.progression_id);
+                    setup
+                        .gm_lines
+                        .push(format!("!mastery {wire_id} {}", u32::from(entry.rank) + 1));
+                    if entry.points > 0 {
+                        setup
+                            .gm_lines
+                            .push(format!("!masteryxp {wire_id} {}", entry.points));
+                    }
                 }
             }
+        }
+        if let Some(trees) = self.tree.cannot() {
+            setup.cannot(trees);
         }
         for item in NO_GM_COMMAND {
             setup.cannot(item.to_owned());
@@ -367,7 +649,8 @@ impl StartReader {
 
     /// The precheck of `ours` against this side's start (design 2.4): the own state's layer
     /// states and sequences (their start times count on each side's own clock), its place, its
-    /// movement flags, and the level map.
+    /// movement flags, and the level map. A layer or a map this side's ledger never holds (a
+    /// capture that began after the server sent it) is a note: nothing is known to compare.
     pub fn precheck(&self, ours: &Self) -> Precheck {
         let mut out = Precheck::default();
         match (self.own(), ours.own()) {
@@ -379,7 +662,12 @@ impl StartReader {
             )),
         }
         let name = |map: Option<&LevelMap>| map.map(|map| map.name.clone());
-        if name(self.map()) != name(ours.map()) {
+        if self.map().is_none() && ours.map().is_some() {
+            out.notes.push(format!(
+                "level map: retail not recorded, ours {:?}",
+                name(ours.map())
+            ));
+        } else if name(self.map()) != name(ours.map()) {
             out.differs.push(format!(
                 "level map: retail {:?}, ours {:?}",
                 name(self.map()),
@@ -407,6 +695,13 @@ pub struct Precheck {
 fn own_differences(retail: &KeptState, ours: &KeptState, out: &mut Precheck) {
     for layer in 0..SLAYER_LAYERS {
         let (left, right) = (retail.layers[layer], ours.layers[layer]);
+        if !left.is_sent() && right.is_sent() {
+            out.notes.push(format!(
+                "L{layer}: retail not recorded, ours state {:?} sequence {:?}",
+                right.state, right.sequence
+            ));
+            continue;
+        }
         if left.state != right.state {
             out.differs.push(format!(
                 "L{layer} state: retail {:?}, ours {:?}",
@@ -438,6 +733,34 @@ fn own_differences(retail: &KeptState, ours: &KeptState, out: &mut Precheck) {
             ours.throttled()
         ));
     }
+}
+
+/// The damage messages (type 3601, damage the player takes) one side's server sent from
+/// `from_ms` up to `to_ms`. A record that does not read counts none (the own states name it).
+pub fn damage_taken(messages: &[RawMessage], from_ms: u64, to_ms: u64) -> usize {
+    messages
+        .iter()
+        .filter(|message| {
+            message.direction == SERVER_TO_CLIENT && (from_ms..to_ms).contains(&message.time_ms)
+        })
+        .filter_map(|message| server_envelopes(&message.payload).ok())
+        .flatten()
+        .filter(|envelope| envelope.type_index() == Some(ON_DAMAGE_TYPE_INDEX))
+        .count()
+}
+
+/// The difference that stops the judge when the two sides took a different number of hits in
+/// their settle and window: retail and ours each meet the creatures of their own world, so a
+/// hit that one side takes and the other does not is not a fault of the server's movement or
+/// actions (design 2.4). A window in which both took the same number stays judged (the sword
+/// control window: retail 3, ours 3).
+pub fn damage_difference(retail: usize, ours: usize) -> Option<String> {
+    (retail != ours).then(|| {
+        format!(
+            "damage taken (3601) from the settle to the window end: retail {retail}, ours \
+             {ours}: the creatures of the two worlds differ"
+        )
+    })
 }
 
 /// A place gap the retail client keeps at rest (within its idle limits, no correction:
@@ -512,7 +835,7 @@ mod tests {
     use nw_capture::test_support::envelope;
     use nw_capture::{connection_messages, connections};
     use nw_messages::{
-        AlcState, BundleMember, FullList, ListChange, MasteryChange, MasteryFields,
+        AlcState, BundleMember, ContainerState, FullList, ListChange, MasteryChange, MasteryFields,
         REPLICATED_STATE_BUNDLE_TYPE_INDEX,
     };
 
@@ -591,14 +914,16 @@ mod tests {
             [
                 format!("!level {}", LEVEL + 1),
                 format!("!tp {} {} {}", at.x, at.y, at.z()),
-                "!heal".to_owned()
+                "!heal".to_owned(),
+                "!mastery 0x12345678 3".to_owned(),
+                "!masteryxp 0x12345678 30".to_owned()
             ]
         );
         assert!(
-            setup
+            !setup
                 .cannot_yet
                 .iter()
-                .any(|item| item.starts_with("progression 0x12345678 rank 3 points 30")),
+                .any(|item| item.contains("0x12345678")),
             "{setup:?}"
         );
         assert!(
@@ -611,17 +936,99 @@ mod tests {
         assert!(text.starts_with("!level 5\n"));
         assert!(
             text.lines()
-                .skip(3)
+                .skip(setup.gm_lines.len())
                 .all(|line| line.starts_with(CANNOT_YET))
         );
     }
 
     #[test]
-    fn a_start_before_any_state_matches_nothing() {
+    fn the_bag_is_emptied_with_one_take_per_bag_stack() {
+        /// Two item indexes; 0 is an empty slot.
+        const HAMMER: u32 = 11;
+        const BOOTS: u32 = 12;
+        /// A container of another component than the bag.
+        const OTHER_CONTAINER: u64 = 76;
+        let item = |item_index| ItemRecord {
+            quantity: u32::from(item_index != NO_ITEM),
+            item_index,
+            ..ItemRecord::default()
+        };
+        let container = |component, elements| BundleMember {
+            component,
+            state: MemberState::Container(ContainerState {
+                items: Some(ReplicatedList::Full(FullList {
+                    version: Some(VERSION),
+                    elements,
+                })),
+                ..ContainerState::default()
+            }),
+        };
+        let mut ledger = TestLedger::default();
+        ledger.server(&[bundle(vec![
+            container(
+                BAG_COMPONENT,
+                vec![item(HAMMER), item(NO_ITEM), item(BOOTS), item(HAMMER)],
+            ),
+            container(OTHER_CONTAINER, vec![item(HAMMER + BOOTS)]),
+        ])]);
+        assert_eq!(
+            start_of(&ledger, u64::MAX).bag_take_lines(),
+            [
+                format!("!take #{HAMMER}"),
+                format!("!take #{BOOTS}"),
+                format!("!take #{HAMMER}")
+            ]
+        );
+        assert!(StartReader::default().bag_take_lines().is_empty());
+    }
+
+    #[test]
+    fn damage_counts_the_3601s_of_the_server_in_the_span_only() {
+        /// One damage message (its body is not read).
+        fn damage() -> Vec<u8> {
+            envelope(ON_DAMAGE_TYPE_INDEX, Vec::new())
+        }
+        let mut ledger = TestLedger::default();
+        ledger
+            .server(&[damage()])
+            .server(&[OwnAlc::default().bundle_envelope()])
+            .server(&[damage(), damage()]);
+        let bytes = ledger.bytes();
+        let span = connections(&bytes).expect("connections")[0];
+        let messages = connection_messages(&bytes, span.id)
+            .expect("messages")
+            .messages;
+        let first_ms = messages[0].time_ms;
+        let last_ms = messages[messages.len() - 1].time_ms;
+        assert_eq!(damage_taken(&messages, first_ms, last_ms + 1), 3);
+        assert_eq!(damage_taken(&messages, first_ms + 1, last_ms + 1), 2);
+        assert_eq!(damage_taken(&messages, first_ms + 1, last_ms), 0);
+        assert_eq!(damage_difference(0, 0), None);
+        assert_eq!(
+            damage_difference(3, 3),
+            None,
+            "the same hits on both sides stay judged"
+        );
+        assert!(
+            damage_difference(0, 2).is_some_and(|line| line.contains("retail 0, ours 2")),
+            "a hit on ours alone stops the judge"
+        );
+    }
+
+    #[test]
+    fn a_start_before_any_state_matches_nothing_and_heals() {
         let mut ledger = TestLedger::default();
         ledger.server(&[OwnAlc::default().bundle_envelope()]);
         let setup = start_of(&ledger, 0).setup();
-        assert!(setup.gm_lines.is_empty());
+        assert_eq!(
+            setup.gm_lines,
+            [
+                "!heal".to_owned(),
+                format!("!mastery all {TOP_MASTERY_RANK}")
+            ],
+            "a character an earlier run left down stands up; with no mastery state, every \
+             weapon gets the top rank"
+        );
         for item in [
             "level:",
             "worn items:",
@@ -650,7 +1057,15 @@ mod tests {
             },
         ])]);
         let setup = start_of(&ledger, u64::MAX).setup();
-        assert_eq!(setup.gm_lines, [format!("!level {FIRST_LEVEL}")]);
+        assert_eq!(
+            setup.gm_lines,
+            [
+                format!("!level {FIRST_LEVEL}"),
+                "!heal".to_owned(),
+                format!("!mastery all {TOP_MASTERY_RANK}")
+            ],
+            "a standing character gets `!heal`, which also raises one that fell"
+        );
         assert!(
             setup
                 .cannot_yet
@@ -660,51 +1075,136 @@ mod tests {
     }
 
     #[test]
+    fn a_character_down_at_the_start_gets_no_heal() {
+        const DOWN: u32 = 0;
+        let mut ledger = TestLedger::default();
+        ledger.server(&[bundle(vec![BundleMember {
+            component: VITALS_KEY,
+            state: MemberState::Vitals(VitalsState::player(DOWN, HEALTH_MAX)),
+        }])]);
+        let setup = start_of(&ledger, u64::MAX).setup();
+        assert_eq!(
+            setup.gm_lines,
+            [format!("!mastery all {TOP_MASTERY_RANK}")],
+            "{setup:?}"
+        );
+        assert!(
+            setup
+                .cannot_yet
+                .iter()
+                .any(|line| line.ends_with("the retail character is down at the start"))
+        );
+    }
+
+    #[test]
+    fn the_active_weapon_is_the_first_main_hand_option_of_the_active_map() {
+        use nw_messages::PaperdollPublic;
+
+        const OFF_HAND_SLOT: u32 = 27;
+        let mut worn = Worn::default();
+        assert_eq!(worn.active_weapon(), None, "no map yet");
+        let active = |slots: &[u32]| PaperdollState {
+            public: Some(PaperdollPublic {
+                active: Some(SlotBits::of(slots.iter().copied())),
+                ..PaperdollPublic::default()
+            }),
+            ..PaperdollState::default()
+        };
+        worn.add(&active(&[slot::MAIN_HAND_OPTION_2, OFF_HAND_SLOT]));
+        assert_eq!(worn.active_weapon(), Some(1));
+        worn.add(&PaperdollState::default());
+        assert_eq!(
+            worn.active_weapon(),
+            Some(1),
+            "a state with no map keeps it"
+        );
+        worn.add(&active(&[OFF_HAND_SLOT]));
+        assert_eq!(worn.active_weapon(), None, "no main-hand option set");
+    }
+
+    #[test]
+    fn the_active_weapon_is_sheathed_when_the_sheathe_map_holds_its_slot() {
+        use nw_messages::PaperdollPublic;
+
+        let maps = |sheathed: &[u32]| PaperdollState {
+            public: Some(PaperdollPublic {
+                sheathed: Some(SlotBits::of(sheathed.iter().copied())),
+                active: Some(SlotBits::of([slot::MAIN_HAND_OPTION_2])),
+                ..PaperdollPublic::default()
+            }),
+            ..PaperdollState::default()
+        };
+        let mut worn = Worn::default();
+        assert_eq!(worn.weapon_sheathed(), None, "no maps yet");
+        worn.add(&maps(&[slot::MAIN_HAND_OPTION_1, slot::MAIN_HAND_OPTION_2]));
+        assert_eq!(worn.weapon_sheathed(), Some(true));
+        worn.add(&maps(&[slot::MAIN_HAND_OPTION_1]));
+        assert_eq!(worn.weapon_sheathed(), Some(false), "option 2 drawn");
+    }
+
+    #[test]
     fn a_mastery_change_sets_and_appends_entries() {
         let mut masteries = Masteries::default();
-        masteries
-            .add(&CategoricalProgressionState::full(VERSION, &[MASTERY]))
-            .expect("full");
+        masteries.add(&CategoricalProgressionState::full(VERSION, &[MASTERY]));
         let raised = MasteryEntry {
             rank: RAISED_RANK,
             ..MASTERY
         };
-        masteries
-            .add(&CategoricalProgressionState::changes(
-                VERSION,
-                &[
-                    MasteryChange {
-                        index: 0,
-                        entry: raised,
-                        fields: MasteryFields::RANK_AND_POINTS,
-                    },
-                    MasteryChange {
-                        index: 1,
-                        entry: MASTERY,
-                        fields: MasteryFields::ALL,
-                    },
-                ],
-            ))
-            .expect("changes");
+        masteries.add(&CategoricalProgressionState::changes(
+            VERSION,
+            &[
+                MasteryChange {
+                    index: 0,
+                    entry: raised,
+                    fields: MasteryFields::RANK_AND_POINTS,
+                },
+                MasteryChange {
+                    index: 1,
+                    entry: MASTERY,
+                    fields: MasteryFields::ALL,
+                },
+            ],
+        ));
         assert_eq!(masteries.entries(), Some(vec![raised, MASTERY]));
-        let mut list = vec![1_u32];
-        let gap = ReplicatedList::Changes(vec![ListChange {
-            index: 2,
-            version: VERSION,
-            value: 3,
-        }]);
-        assert!(apply(&mut list, Some(&gap)).is_err());
-        let full = ReplicatedList::Full(FullList {
+    }
+
+    #[test]
+    fn a_list_change_past_the_end_leaves_the_elements_between_unknown() {
+        let change = |index, value| {
+            ReplicatedList::Changes(vec![ListChange {
+                index,
+                version: VERSION,
+                value,
+            }])
+        };
+        let mut list = Kept::default();
+        list.apply(Some(&change(2, 3_u32)));
+        assert_eq!(
+            (list.get(2), list.get(0), list.whole()),
+            (Some(3), None, None)
+        );
+        list.apply(Some(&ReplicatedList::Full(FullList {
             version: Some(VERSION),
             elements: vec![7, 8],
-        });
-        apply(&mut list, Some(&full)).expect("full");
-        assert_eq!(list, [7, 8]);
+        })));
+        assert_eq!(list.whole(), Some(vec![7, 8]));
+        list.apply(Some(&change(2, 9)));
+        assert_eq!(
+            list.whole(),
+            Some(vec![7, 8, 9]),
+            "an append keeps the list whole"
+        );
+        list.apply(Some(&change(4, 1)));
+        assert_eq!(list.whole(), None, "a gap does not");
+        assert_eq!(
+            list.sent().collect::<Vec<_>>(),
+            [(0, 7), (1, 8), (2, 9), (4, 1)]
+        );
     }
 
     #[test]
     fn worn_items_give_wear_and_take_off_lines() {
-        use nw_messages::{PaperdollOwner, PaperdollPublic, paperdoll::slot};
+        use nw_messages::{PaperdollOwner, PaperdollPublic};
 
         const SWORD_INDEX: u32 = 1207;
         const SWORD_SCORE: u32 = 125;
@@ -749,7 +1249,7 @@ mod tests {
             }),
         };
         let mut worn = Worn::default();
-        worn.add(&state).expect("paperdoll");
+        worn.add(&state);
         let mut setup = Setup::default();
         worn.setup(&mut setup);
         assert_eq!(
@@ -763,6 +1263,169 @@ mod tests {
         assert_eq!(setup.cannot_yet.len(), 2, "{setup:?}");
         assert!(setup.cannot_yet[0].contains("in slot 25"));
         assert!(setup.cannot_yet[1].contains(&format!("#{RING_INDEX} in {RING_SLOT}")));
+    }
+
+    #[test]
+    fn a_late_start_takes_the_slot_ids_of_another_start_of_the_character() {
+        use nw_messages::{PaperdollOwner, PaperdollPublic};
+
+        /// The retail run's bow, sent as a change at index 7 only, and the paperdoll component.
+        const BOW_INDEX: u32 = 19933;
+        const BOW_SCORE: u32 = 600;
+        const BOW_AT: u32 = 7;
+        const PAPERDOLL_COMPONENT: u64 = 1;
+        /// The slot list of the character's own login (2026-12-14), and its shield at index 1.
+        const LOGIN_SLOTS: [u32; 9] = [0, 27, 4, 3, 48, 25, 2, 24, 1];
+        const SHIELD_INDEX: u32 = 16418;
+        const SHIELD_SCORE: u32 = 572;
+        const SHIELD_AT: u32 = 1;
+        let start = |state: PaperdollState| {
+            let mut ledger = TestLedger::default();
+            ledger.server(&[bundle(vec![BundleMember {
+                component: PAPERDOLL_COMPONENT,
+                state: MemberState::Paperdoll(Box::new(state)),
+            }])]);
+            start_of(&ledger, u64::MAX)
+        };
+        let late = start(PaperdollState {
+            owner: Some(PaperdollOwner {
+                visible_items: Some(ReplicatedList::Changes(vec![ListChange {
+                    index: BOW_AT,
+                    version: VERSION,
+                    value: ItemRecord {
+                        item_index: BOW_INDEX,
+                        gear_score: BOW_SCORE,
+                        ..ItemRecord::default()
+                    },
+                }])),
+                ..PaperdollOwner::default()
+            }),
+            ..PaperdollState::default()
+        });
+        let login = start(PaperdollState {
+            public: Some(PaperdollPublic {
+                visible_slots: Some(ReplicatedList::Full(FullList {
+                    version: Some(VERSION),
+                    elements: LOGIN_SLOTS.to_vec(),
+                })),
+                ..PaperdollPublic::default()
+            }),
+            owner: Some(PaperdollOwner {
+                visible_items: Some(ReplicatedList::Changes(
+                    [
+                        (SHIELD_AT, SHIELD_INDEX, SHIELD_SCORE),
+                        (BOW_AT, BOW_INDEX + 1, BOW_SCORE),
+                    ]
+                    .into_iter()
+                    .map(|(index, item_index, gear_score)| ListChange {
+                        index,
+                        version: VERSION,
+                        value: ItemRecord {
+                            item_index,
+                            gear_score,
+                            ..ItemRecord::default()
+                        },
+                    })
+                    .collect(),
+                )),
+                ..PaperdollOwner::default()
+            }),
+        });
+        let wear = format!(
+            "!wear #{BOW_INDEX} {} {BOW_SCORE}",
+            slot::MAIN_HAND_OPTION_1
+        );
+        let alone = late.setup();
+        assert!(!alone.gm_lines.contains(&wear), "{alone:?}");
+        let setup = late.with_slots_of(Some(&login)).setup();
+        assert!(setup.gm_lines.contains(&wear), "{setup:?}");
+        let shield = format!("!wear #{SHIELD_INDEX} {} {SHIELD_SCORE}", LOGIN_SLOTS[1]);
+        assert!(
+            setup.gm_lines.contains(&shield),
+            "an item this ledger never sent is the other ledger's: {setup:?}"
+        );
+        for (index, slot_id) in (0..).zip(LOGIN_SLOTS) {
+            let takeoff = format!("!takeoff {slot_id}");
+            assert_eq!(
+                setup.gm_lines.contains(&takeoff),
+                index != BOW_AT && index != SHIELD_AT,
+                "a slot neither ledger sent is taken off, this ledger's bow stays: {setup:?}"
+            );
+        }
+        assert!(
+            setup
+                .cannot_yet
+                .iter()
+                .any(|line| line.contains("slot ids come from another ledger")),
+            "{setup:?}"
+        );
+    }
+
+    #[test]
+    fn a_worn_slot_retail_does_not_list_is_taken_off_and_its_item_taken() {
+        use nw_messages::{PaperdollOwner, PaperdollPublic};
+
+        /// A bow and a shield, by item index, and the paperdoll component (any is read).
+        const BOW_INDEX: u32 = 39427;
+        const SHIELD_INDEX: u32 = 16048;
+        const PAPERDOLL_COMPONENT: u64 = 1;
+        let worn = |slots: Vec<u32>, items: Vec<u32>| {
+            let mut ledger = TestLedger::default();
+            ledger.server(&[bundle(vec![BundleMember {
+                component: PAPERDOLL_COMPONENT,
+                state: MemberState::Paperdoll(Box::new(PaperdollState {
+                    owner: Some(PaperdollOwner {
+                        visible_items: Some(ReplicatedList::Full(FullList {
+                            version: Some(VERSION),
+                            elements: items
+                                .into_iter()
+                                .map(|item_index| ItemRecord {
+                                    item_index,
+                                    ..ItemRecord::default()
+                                })
+                                .collect(),
+                        })),
+                        ..PaperdollOwner::default()
+                    }),
+                    public: Some(PaperdollPublic {
+                        visible_slots: Some(ReplicatedList::Full(FullList {
+                            version: Some(VERSION),
+                            elements: slots,
+                        })),
+                        ..PaperdollPublic::default()
+                    }),
+                })),
+            }])]);
+            start_of(&ledger, u64::MAX)
+        };
+        let retail = worn(vec![slot::MAIN_HAND_OPTION_2], vec![BOW_INDEX]);
+        let ours = worn(
+            vec![
+                slot::MAIN_HAND_OPTION_2,
+                slot::OFF_HAND_OPTION_1,
+                slot::CHEST,
+            ],
+            vec![BOW_INDEX, SHIELD_INDEX, NO_ITEM],
+        );
+        assert_eq!(
+            ours.unlisted_worn_lines(&retail),
+            [
+                format!("!takeoff {}", slot::OFF_HAND_OPTION_1),
+                format!("!take #{SHIELD_INDEX}")
+            ],
+            "the listed bow slot and the empty chest slot get no line"
+        );
+        assert!(retail.unlisted_worn_lines(&retail).is_empty());
+        assert_eq!(
+            ours.unlisted_worn_lines(&StartReader::default()),
+            [
+                format!("!takeoff {}", slot::MAIN_HAND_OPTION_2),
+                format!("!take #{BOW_INDEX}"),
+                format!("!takeoff {}", slot::OFF_HAND_OPTION_1),
+                format!("!take #{SHIELD_INDEX}")
+            ],
+            "a slot the retail ledger did not send is taken off"
+        );
     }
 
     #[test]
@@ -805,6 +1468,62 @@ mod tests {
         assert_eq!(
             retail.precheck(&StartReader::default()).differs,
             ["own state: retail has one, ours has none"]
+        );
+        let unrecorded = StartReader::default().precheck(&retail);
+        assert_eq!(
+            unrecorded.differs,
+            ["own state: retail has none, ours has one"]
+        );
+    }
+
+    /// Body states (layer 0) of the unrecorded-field test.
+    const BODY_STATE: u64 = 31;
+    const OTHER_STATE: u64 = 27;
+
+    /// A capture that began after the login holds no layer the server sent before it, and no
+    /// 1635: those are notes, and the fields retail holds still count.
+    #[test]
+    fn a_layer_or_map_retail_never_recorded_is_a_note() {
+        let start = |body_state: Option<u64>, map: bool| {
+            let mut ledger = TestLedger::default();
+            if map {
+                ledger.server(&[envelope(
+                    LEVEL_INFO_CHANGED_MSG_TYPE_INDEX,
+                    LevelInfoChangedMsg::open_world(1, 1, 0)
+                        .encode()
+                        .expect("1635"),
+                )]);
+            }
+            ledger.server(&[bundle(vec![BundleMember {
+                component: OWN_ALC_KEY,
+                state: MemberState::Alc(AlcState::at_position(place())),
+            }])]);
+            ledger.server(&[OwnAlc {
+                body_state,
+                ..OwnAlc::default()
+            }
+            .bundle_envelope()]);
+            start_of(&ledger, u64::MAX)
+        };
+        let retail = start(None, false);
+        let ours = start(Some(BODY_STATE), true);
+        let map_name = ours.map().map(|map| map.name.clone());
+        assert!(map_name.is_some());
+        let precheck = retail.precheck(&ours);
+        assert!(precheck.differs.is_empty(), "{precheck:?}");
+        assert_eq!(
+            precheck.notes,
+            [
+                format!("L0: retail not recorded, ours state Some({BODY_STATE}) sequence None"),
+                format!("level map: retail not recorded, ours {map_name:?}"),
+            ]
+        );
+        let changed = start(Some(BODY_STATE), false).precheck(&start(Some(OTHER_STATE), false));
+        assert_eq!(
+            changed.differs,
+            [format!(
+                "L0 state: retail Some({BODY_STATE}), ours Some({OTHER_STATE})"
+            )]
         );
     }
 

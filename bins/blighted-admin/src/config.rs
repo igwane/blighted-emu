@@ -444,8 +444,7 @@ mod tests {
     }
 
     fn load_changed(from: &str, to: &str) -> Result<AdminConfig, AdminConfigError> {
-        let committed =
-            std::fs::read_to_string(repo_root().join("config/blighted-admin.toml")).expect("read");
+        let committed = committed();
         let changed = committed.replace(from, to);
         assert_ne!(changed, committed);
         let dir = tempfile::tempdir().expect("dir");
@@ -578,8 +577,7 @@ mod tests {
 
     #[test]
     fn server_mode_may_listen_off_loopback() {
-        let committed =
-            std::fs::read_to_string(repo_root().join("config/blighted-admin.toml")).expect("read");
+        let committed = committed();
         let changed = committed
             .replace("mode = \"local\"\n", SERVER_ACCESS)
             .replace("listen = \"127.0.0.1:", "listen = \"0.0.0.0:");
@@ -597,8 +595,7 @@ mod tests {
 
     #[test]
     fn discord_login_is_read_in_server_mode_and_refused_in_local_mode() {
-        let committed =
-            std::fs::read_to_string(repo_root().join("config/blighted-admin.toml")).expect("read");
+        let committed = committed();
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path().join("blighted-admin.toml");
         let server = committed.replace(
@@ -644,7 +641,11 @@ mod tests {
     }
 
     fn committed() -> String {
-        std::fs::read_to_string(repo_root().join("config/blighted-admin.toml")).expect("read")
+        std::fs::read_to_string(repo_root().join("config/blighted-admin.toml"))
+            .expect("read")
+            // Normalise CRLF -> LF so the LF-keyed `.replace()` calls below match even when
+            // git checked the file out with `core.autocrlf=true` (Windows). No-op on Linux.
+            .replace("\r\n", "\n")
     }
 
     #[test]

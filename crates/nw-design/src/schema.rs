@@ -540,6 +540,9 @@ mod tests {
         );
     }
 
+    // `LT_A.toml` and `lt_a.toml` are distinct ids only on a case-sensitive filesystem; on
+    // Windows they name the same file, so no DuplicateId is reported. Unix-only check.
+    #[cfg(unix)]
     #[test]
     fn ids_that_differ_only_in_case_are_one_id() {
         let errors = problems(&[

@@ -572,3 +572,42 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, feature = "local-data"))]
+mod retail_tests {
+    use nw_content::layout::repo_layout;
+    use nw_world::dungeon_scripts::OPEN_WORLD_LEVEL;
+    use nw_world::records::WorldFile;
+    use nw_world::settlements::is_settlement_slice;
+
+    use super::*;
+    use crate::trading_post::Settlements;
+
+    /// Every retail trading post stands in reach of the settlement whose capital is nearest, so
+    /// its orders name that settlement (a Discord report: orders at two settlements' trading
+    /// posts failed with `InvalidOutpost`).
+    #[test]
+    fn every_retail_trading_post_names_a_settlement() {
+        let level = WorldFile::load(&repo_layout(), OPEN_WORLD_LEVEL).expect("world");
+        let settlements = Settlements::from_capitals(&level.capitals);
+        let far: Vec<_> = TRADING_POSTS
+            .iter()
+            .filter(|post| settlements.nearest(post.x, post.y).is_none())
+            .map(|post| {
+                let nearest = level
+                    .capitals
+                    .iter()
+                    .filter(|capital| is_settlement_slice(&capital.slice_name))
+                    .map(|capital| {
+                        (capital.position[0] - post.x).hypot(capital.position[1] - post.y)
+                    })
+                    .fold(f32::INFINITY, f32::min);
+                (post.x, post.y, nearest)
+            })
+            .collect();
+        assert!(
+            far.is_empty(),
+            "trading posts out of reach (x, y, m): {far:?}"
+        );
+    }
+}

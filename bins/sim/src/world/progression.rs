@@ -31,11 +31,10 @@ use super::{Player, SimWorld};
 const MAX_COINS: u64 = i64::MAX.unsigned_abs();
 /// The answer for a level or mastery command when the content has no level table.
 const NO_LEVELS: &str = "the content has no level table";
-/// The slot key of each mapped slot of an ability table: retail sends 402, 115 and 139 for the
-/// three slots of all 29 tables (newchar 2026-09-18 and NH-MSQ-2.1 logins; meaning Unknown).
-/// The most points of one territory standing point (3681 note: territory standing entries
-/// hold up to 14).
-const TERRITORY_POINT_MAX: u16 = 14;
+/// The most points of one territory standing bonus: the `PointCap` of every
+/// `TerritoryRankBonus_*` pool (`javelindata_progressionpools`, build 25810808), one point per
+/// standing rank up to rank 300. Each bonus is also held to its own `MaxLevel` (97 to 102).
+const TERRITORY_POINT_MAX: u16 = 300;
 
 /// Why a territory standing point was not spent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +47,8 @@ pub(super) enum TerritoryRefusal {
     NoPointLeft,
     /// The bonus holds its most points.
     AtMaxLevel,
+    /// The row of the pool's next unclaimed standing level does not offer the bonus.
+    NotOffered,
 }
 
 /// One weapon progression point a player assigned points to.
@@ -561,8 +562,10 @@ impl Masteries {
     /// Spends one territory standing point (4040) on bonus `point` of `pool` at standing rank
     /// `rank`, while the pool holds `available` points in all: the bonus needs its
     /// `RequiredCategoricalProgressionLevel`, holds at most its `MaxLevel` and
-    /// [`TERRITORY_POINT_MAX`] points (3681 note), and the paid points of the pool stay at most
-    /// `available`; a bonus with `DoNotSpendPoint` uses none. Retail answered a paid bonus with
+    /// [`TERRITORY_POINT_MAX`] points, and the paid points of the pool stay at most
+    /// `available`; a bonus with `DoNotSpendPoint` uses none. The bonus must be one the row of the
+    /// pool's next unclaimed level offers: the row whose rank is the pool's paid points
+    /// ([`CharacterPoints::territory_rank_offers`]). Retail answered a paid bonus with
     /// the pool counts and the point list, a free one (`TB_PurchaseHouse`) with the point list
     /// alone (`MSQ10-lv40` at 1,789,576,112 s): the next bundle does the same.
     pub(super) fn spend_territory_point(
@@ -579,8 +582,13 @@ impl Masteries {
         if rank < bonus.required_rank {
             return Err(TerritoryRefusal::RankTooLow);
         }
-        if bonus.spends_point && self.paid_in(rules, pool) >= available {
+        let paid = self.paid_in(rules, pool);
+        if bonus.spends_point && paid >= available {
             return Err(TerritoryRefusal::NoPointLeft);
+        }
+        let next_level = u16::try_from(paid).unwrap_or(u16::MAX);
+        if !rules.territory_rank_offers(next_level, point) {
+            return Err(TerritoryRefusal::NotOffered);
         }
         let most = bonus.max_level.min(TERRITORY_POINT_MAX);
         match self
@@ -931,14 +939,15 @@ impl SimWorld {
         })
     }
 
-    /// Adds `amount` experience to the weapon mastery `id` of the player `entity`.
+    /// Adds `amount` experience to the weapon mastery `id` (or its wire id, `0x` and hex) of the
+    /// player `entity`.
     pub(super) fn give_mastery_experience(
         &mut self,
         entity: u64,
         id: &str,
         amount: u32,
     ) -> AdminReply {
-        let Some(mastery) = self.content.progression.categorical(id).cloned() else {
+        let Some(mastery) = self.content.progression.categorical_by_word(id).cloned() else {
             return unknown_mastery(id);
         };
         self.with_player(entity, |player| {
@@ -947,7 +956,8 @@ impl SimWorld {
         })
     }
 
-    /// Sets the weapon mastery `id` of the player `entity` (every one for `None`) at the start
+    /// Sets the weapon mastery `id` (or its wire id, `0x` and hex) of the player `entity` (every
+    /// one for `None`) at the start
     /// of `rank` (zero-based), at most the top rank.
     pub(super) fn set_mastery_rank(
         &mut self,
@@ -956,7 +966,7 @@ impl SimWorld {
         rank: u16,
     ) -> AdminReply {
         let masteries: Vec<Mastery> = match id {
-            Some(id) => match self.content.progression.categorical(id) {
+            Some(id) => match self.content.progression.categorical_by_word(id) {
                 Some(mastery) => vec![mastery.clone()],
                 None => return unknown_mastery(id),
             },
@@ -1067,7 +1077,7 @@ mod tests {
     const GAIN_STORAGE: TerritoryBonusRow<'static> = TerritoryBonusRow {
         id: "TB_GainStorage",
         category: Some(TERRITORY_CATEGORY),
-        max_level: 15,
+        max_level: 100,
         do_not_spend_point: None,
         required_rank: None,
     };
@@ -1079,12 +1089,20 @@ mod tests {
         required_rank: Some(1),
     };
 
-    /// The bonus rules of territory 2.
+    /// The bonus rules of territory 2, with every rank offering the three test bonuses.
     fn territory_rules() -> CharacterPoints {
-        CharacterPoints::default().with_territory_pools(
-            [(TERRITORY_POOL, 300, None)],
-            [GAIN_STANDING, GAIN_STORAGE, PURCHASE_HOUSE],
-        )
+        let offers = [
+            Some(GAIN_STANDING.id),
+            Some(GAIN_STORAGE.id),
+            Some(PURCHASE_HOUSE.id),
+            None,
+        ];
+        CharacterPoints::default()
+            .with_territory_pools(
+                [(TERRITORY_POOL, 300, None)],
+                [GAIN_STANDING, GAIN_STORAGE, PURCHASE_HOUSE],
+            )
+            .with_territory_offers((0..i64::from(TERRITORY_POINT_MAX)).map(|rank| (rank, offers)))
     }
 
     /// Retail `98_c_01b_fenredemption`: `CovenantTokens` at rank 1 holds up to 30,000 (rank 0:
@@ -1116,16 +1134,18 @@ mod tests {
     }
 
     #[test]
-    fn territory_points_spend_to_the_cap_and_are_carried() {
+    fn territory_points_spend_to_the_bonus_max_level_and_are_carried() {
         let pool = territory_pool_crc(TERRITORY);
         let point = lowercase_crc32(GAIN_STANDING.id);
         let rules = territory_rules();
         let progression = progression();
-        const AVAILABLE: u32 = 30;
-        const RANK: u16 = 30;
+        /// The top standing rank: the pool holds its `PointCap`.
+        const RANK: u16 = TERRITORY_POINT_MAX;
+        let available = u32::from(RANK);
+        let max_level = u16::try_from(GAIN_STANDING.max_level).expect("a small MaxLevel");
         let mut masteries = Masteries::default();
         assert_eq!(
-            masteries.spend_territory_point(&rules, pool, point, RANK, AVAILABLE),
+            masteries.spend_territory_point(&rules, pool, point, RANK, available),
             Ok(())
         );
         let (_, pools) = masteries.take_change(&progression);
@@ -1144,27 +1164,27 @@ mod tests {
             .point_entries
         );
         assert_eq!(masteries.take_change(&progression), (None, None));
-        for _ in 1..TERRITORY_POINT_MAX {
+        for _ in 1..max_level {
             assert_eq!(
-                masteries.spend_territory_point(&rules, pool, point, RANK, AVAILABLE),
+                masteries.spend_territory_point(&rules, pool, point, RANK, available),
                 Ok(())
             );
         }
         assert_eq!(
-            masteries.spend_territory_point(&rules, pool, point, RANK, AVAILABLE),
+            masteries.spend_territory_point(&rules, pool, point, RANK, available),
             Err(TerritoryRefusal::AtMaxLevel),
-            "at the cap"
+            "at the bonus's MaxLevel"
         );
         assert!(masteries.take_change(&progression).1.is_some());
         assert_eq!(
             masteries.carried_territory_points(),
-            [(pool, point, TERRITORY_POINT_MAX)]
+            [(pool, point, max_level)]
         );
         let mut restored =
             Masteries::default().with_territory_points(&masteries.carried_territory_points());
         assert_eq!(
             restored.carried_territory_points(),
-            [(pool, point, TERRITORY_POINT_MAX)]
+            [(pool, point, max_level)]
         );
         let (_, first) = restored.first_states(&progression);
         assert_eq!(
@@ -1179,10 +1199,118 @@ mod tests {
                 &[PointEntry {
                     pool,
                     point,
-                    level: TERRITORY_POINT_MAX,
+                    level: max_level,
                 }],
             )
             .point_entries
+        );
+    }
+
+    #[test]
+    fn a_saved_territory_level_loads_unchanged_up_to_the_pool_cap() {
+        const POOL: u32 = 0xd65a_1577;
+        const POINT: u32 = 0x1234_5678;
+        /// A level above the old cap of 14, as a top-rank save holds it.
+        const SAVED_LEVEL: u16 = 101;
+        let saved = [(POOL, POINT, SAVED_LEVEL)];
+        assert_eq!(
+            Masteries::default()
+                .with_territory_points(&saved)
+                .carried_territory_points(),
+            saved
+        );
+        let past_cap = [(POOL, POINT, TERRITORY_POINT_MAX + 1)];
+        assert_eq!(
+            Masteries::default()
+                .with_territory_points(&past_cap)
+                .carried_territory_points(),
+            [(POOL, POINT, TERRITORY_POINT_MAX)],
+            "a level past the pool cap"
+        );
+    }
+
+    #[test]
+    fn each_point_picks_from_the_row_of_its_level_as_retail_did() {
+        /// Retail rows 0 to 7 of `Territory_Standing` (build 25810808), less the house.
+        const ROWS: [[&str; 3]; 8] = [
+            ["TB_GainStanding", "TB_GainXP", "TB_GainGatherRate"],
+            ["TB_TaxStations", "TB_TaxTradingPost", "TB_GainStorage"],
+            ["TB_GainStanding", "TB_TaxStations", "TB_GainGatherRate"],
+            ["TB_TaxTradingPost", "TB_GainXP", "TB_GainStorage"],
+            ["TB_GainStanding", "TB_TaxStations", "TB_GainGatherRate"],
+            ["TB_GainXP", "TB_TaxTradingPost", "TB_GainStorage"],
+            ["TB_GainStanding", "TB_TaxStations", "TB_GainGatherRate"],
+            ["TB_TaxTradingPost", "TB_GainXP", "TB_GainStorage"],
+        ];
+        /// Retail `MSQ10-lv40` at 1,288 s to 1,301 s: territory 2 at rank 8 spent its 8 points.
+        const RETAIL_PICKS: [&str; 8] = [
+            "TB_GainXP",
+            "TB_GainStorage",
+            "TB_GainGatherRate",
+            "TB_GainXP",
+            "TB_GainGatherRate",
+            "TB_GainXP",
+            "TB_GainGatherRate",
+            "TB_GainXP",
+        ];
+        const RANK: u16 = 8;
+        const BONUS_MAX_LEVEL: i64 = 100;
+        let bonus = |id| TerritoryBonusRow {
+            id,
+            category: Some(TERRITORY_CATEGORY),
+            max_level: BONUS_MAX_LEVEL,
+            do_not_spend_point: None,
+            required_rank: None,
+        };
+        let rules = CharacterPoints::default()
+            .with_territory_pools(
+                [(TERRITORY_POOL, 300, None)],
+                ROWS.iter().flatten().map(|id| bonus(*id)),
+            )
+            .with_territory_offers((0..).zip(ROWS).map(|(rank, [one, two, three])| {
+                (rank, [Some(one), Some(two), Some(three), None])
+            }));
+        let pool = territory_pool_crc(TERRITORY);
+        let available = u32::from(RANK);
+        let mut masteries = Masteries::default();
+        assert_eq!(
+            masteries.spend_territory_point(
+                &rules,
+                pool,
+                lowercase_crc32("TB_GainStorage"),
+                RANK,
+                available
+            ),
+            Err(TerritoryRefusal::NotOffered),
+            "row 0 offers no storage"
+        );
+        for pick in RETAIL_PICKS {
+            assert_eq!(
+                masteries.spend_territory_point(
+                    &rules,
+                    pool,
+                    lowercase_crc32(pick),
+                    RANK,
+                    available
+                ),
+                Ok(()),
+                "{pick}"
+            );
+        }
+        assert_eq!(
+            masteries.spend_territory_point(
+                &rules,
+                pool,
+                lowercase_crc32("TB_GainXP"),
+                RANK + 1,
+                available + 1
+            ),
+            Err(TerritoryRefusal::NotOffered),
+            "a level past the known rows"
+        );
+        assert_eq!(
+            masteries.territory_point_level(pool, lowercase_crc32("TB_GainXP")),
+            4
         );
     }
 
@@ -1864,6 +1992,27 @@ mod tests {
         assert_eq!(progress.coins, 77);
         assert_eq!(progress.masteries, BTreeMap::from([(SWORD.to_owned(), 20)]));
         assert_eq!(saved_progress(&mut world), None, "saved once");
+        // A ledger names a mastery by its wire id only (retail-bot's start setup).
+        let sword_wire_id = format!("{:#010x}", nw_formats::objectstream::lowercase_crc32(SWORD));
+        assert_eq!(
+            run(
+                &mut world,
+                AdminAction::SetMasteryRank {
+                    entity: PLAYER,
+                    mastery: Some(sword_wire_id),
+                    rank: 1,
+                }
+            ),
+            AdminReply::Done
+        );
+        let rank_one = progression()
+            .mastery(SWORD)
+            .expect("sword")
+            .experience_for_rank(1);
+        assert_eq!(
+            saved_progress(&mut world).expect("a save").masteries,
+            BTreeMap::from([(SWORD.to_owned(), rank_one)])
+        );
         assert_eq!(
             run(
                 &mut world,

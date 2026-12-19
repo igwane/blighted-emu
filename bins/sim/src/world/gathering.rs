@@ -22,9 +22,15 @@
 //! effects and attribute threshold effects for the tradeskill (`INS*`: Strength 300 "25% chance
 //! to mine an ore with a single swing", Constitution 300 "... to chop down a tree in a single
 //! swing", [`nw_content::status_effects::RewardMods::instant_gather`]) it ends at the server's
-//! next gather step ([`GATHER_TICK_MS`]) instead of after its work. Inferred: the client times
-//! the swing itself, as every mining and logging gatherable of build 25810808 has `WaitForImpact`
-//! 1; no retail capture holds a gather of a player with such an effect.
+//! next gather step ([`GATHER_TICK_MS`]) instead of after its work.
+//!
+//! A tool gather of a gatherable whose `WaitForImpact` is true (163 mining and 107 logging
+//! gatherables of build 25810808) ends at the first impact of the gatherer's swing at or after
+//! its end ([`OpenGather::due`]): the start of the `GatherMomentOfImpact` marker of the gather
+//! fragment the player's script plays ([`GatherImpacts`]). Observed
+//! ([`nw_content::gathering::Gatherables::ends_at_impact`]): retail ended such gathers up to one
+//! swing after their work, each at an impact of the swing; a single swing ended at the first
+//! impact (the orichalcum vein's 135 at 0.883 s, the pick's first impact at 0.867 s).
 //!
 //! The gatherer's held status effects (status effect bonuses study 2026-11-11, [`LootBonuses`]):
 //! the gather's loot roll adds their luck for the tradeskill (`ROL_*`; a gather without a
@@ -179,6 +185,14 @@ const NO_NAME: &[u8] = &[];
 /// The server tick a hand gather ends on (retail flint 0.25 s ended 300 to 307 ms after the
 /// accept: the gather time rounded up to the tick, plus one).
 const GATHER_TICK_MS: u64 = 33;
+/// The marker of a gather fragment's impact (`GatherMomentOfImpact`: 867 to 1,000 ms of the 2H
+/// pick's `Gather`, 500 to 700 ms of the 2H axe's).
+pub(super) const GATHER_IMPACT_MARKER: &str = "GatherMomentOfImpact";
+/// How long a gather that ends at an impact waits past its end for one at most: the longest
+/// gather fragment with an impact marker (`Dressing`, 4,700 ms, build 25810808), as the first
+/// impact after the end comes within one swing. Inferred: a gather whose player's script plays
+/// no impact (no input records) still ends.
+const IMPACT_WAIT_LIMIT_MS: u64 = 4_700;
 /// The efficiency of a gather by hand (retail flint, bushes and chests: 1.0), and of a tool
 /// gather whose tool has no efficiency row, before the tradeskill's.
 const HAND_EFFICIENCY: f32 = 1.0;
@@ -359,9 +373,12 @@ pub(super) struct OpenGather {
     /// The work done per ms of gather.
     efficiency: f32,
     end_ms: u64,
-    /// For calibrated tool gathers, the old (unscaled) deadline. The client can finish first,
-    /// using the same end/cancel message. No reward is possible before this original deadline.
+    /// For calibrated tool gathers that do not wait for an impact, the unscaled deadline.
+    /// The client can finish first using the same end/cancel message.
     client_finish_after_ms: Option<u64>,
+    /// It ends at the first impact of its swing at or after `end_ms`
+    /// ([`nw_content::gathering::Gatherables::ends_at_impact`]).
+    waits_for_impact: bool,
     /// The gatherer count its start sent ([`NO_GATHERERS`] for a start that sent none).
     gatherers: u8,
     /// Its object is instanced ([`nw_content::gathering::InstancedGathers`]): the gather is the
@@ -372,6 +389,22 @@ pub(super) struct OpenGather {
 }
 
 impl OpenGather {
+    /// Whether it ends at `now_ms`, its gatherer's latest swing impact having started at
+    /// `last_impact_ms`: at its end, or for one that waits for an impact, at the first impact
+    /// at or after its end ([`IMPACT_WAIT_LIMIT_MS`] after its end at the latest).
+    fn due(&self, now_ms: u64, last_impact_ms: Option<u64>) -> bool {
+        now_ms >= self.end_ms
+            && (!self.waits_for_impact
+                || last_impact_ms.is_some_and(|impact_ms| impact_ms >= self.end_ms)
+                || now_ms >= self.end_ms.saturating_add(IMPACT_WAIT_LIMIT_MS))
+    }
+
+    /// When its work is done, ms.
+    #[cfg(test)]
+    pub(super) const fn end_ms(&self) -> u64 {
+        self.end_ms
+    }
+
     /// The encounter start object (or gate switch) it gathers; `None` for another gather.
     pub(super) const fn object(&self) -> Option<u64> {
         self.object
@@ -412,6 +445,32 @@ impl OpenGather {
                 ended_before,
             )
         }
+    }
+}
+
+/// The impacts of a player's gather swings: when the latest one started. A swing's impact is
+/// the [`GATHER_IMPACT_MARKER`] of the fragment its script plays ([`super::cage::step`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct GatherImpacts {
+    /// The marker holds after the latest record.
+    on: bool,
+    /// When the latest impact started, ms.
+    last_start_ms: Option<u64>,
+}
+
+impl GatherImpacts {
+    /// The marker holds (`on`) after the record of `now_ms`: an impact starts when it did not
+    /// hold before.
+    pub(super) fn note(&mut self, on: bool, now_ms: u64) {
+        if on && !self.on {
+            self.last_start_ms = Some(now_ms);
+        }
+        self.on = on;
+    }
+
+    /// When the latest impact started, ms; `None` before the first.
+    pub(super) const fn last_start_ms(self) -> Option<u64> {
+        self.last_start_ms
     }
 }
 
@@ -773,7 +832,11 @@ impl SimWorld {
         };
         #[allow(clippy::cast_precision_loss, reason = "a percentage between 100 and 200")]
         let work_efficiency = if percent > 100 { efficiency * 100.0 / percent as f32 } else { efficiency };
-        let client_finish_after_ms = (percent > 100)
+        let waits_for_impact = tool_efficiency.is_some()
+            && request
+                .gatherable
+                .is_some_and(|crc| self.content.gatherables.ends_at_impact(crc));
+        let client_finish_after_ms = (percent > 100 && !waits_for_impact)
             .then(|| now_ms.saturating_add(original_duration_ms));
         let run = GatherRun {
             amount,
@@ -800,7 +863,7 @@ impl SimWorld {
         }
         let started = gather_started(request.target_entity, &mut player.gathers, run);
         player.extra_members.extend(started);
-        tracing::debug!(player = number, gatherable = %gatherable.id, duration_ms, original_duration_ms, percent, work_ms, efficiency, single_swing, "gather");
+        tracing::debug!(player = number, gatherable = %gatherable.id, duration_ms, original_duration_ms, percent, work_ms, efficiency, single_swing, waits_for_impact, "gather");
         self.open_gathers.push(OpenGather {
             number,
             request,
@@ -814,6 +877,7 @@ impl SimWorld {
             efficiency: work_efficiency,
             end_ms: now_ms.saturating_add(duration_ms),
             client_finish_after_ms,
+            waits_for_impact,
             gatherers,
             instanced,
             group: group.is_some(),
@@ -871,6 +935,7 @@ impl SimWorld {
             efficiency: HAND_EFFICIENCY,
             end_ms: now_ms.saturating_add(duration_ms),
             client_finish_after_ms: None,
+            waits_for_impact: false,
             gatherers: NO_GATHERERS,
             instanced: false,
             group: false,
@@ -1263,9 +1328,16 @@ impl SimWorld {
                     .start_object
                     .is_none_or(|object| objects.stands(object))
         });
+        let impacts: HashMap<u64, u64> = {
+            let mut query = self.world.query::<&Player>();
+            query
+                .iter(&self.world)
+                .filter_map(|player| Some((player.number, player.gather_impacts.last_start_ms()?)))
+                .collect()
+        };
         let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.open_gathers)
             .into_iter()
-            .partition(|gather| now_ms >= gather.end_ms);
+            .partition(|gather| gather.due(now_ms, impacts.get(&gather.number).copied()));
         self.open_gathers = later;
         // The gathers of each group node that ended before in this tick (`GatherCounters`).
         let mut group_ends: HashMap<[u8; RAW_ID_LEN], u32> = HashMap::new();
@@ -2036,7 +2108,7 @@ impl SimWorld {
         // cancel at 2,571 ms and gave nothing).
         // A calibrated gather may receive the client's end before our adjusted timer. The
         // end and voluntary cancel share one wire message: accept only at/after the original
-        // unscaled completion time, never sooner than the former server's authoritative end.
+        // unscaled completion time, and only for gathers that do not wait for an impact.
         if let Some(at) = running
             && (now_ms >= self.open_gathers[at].end_ms
                 || self.open_gathers[at].client_finish_after_ms.is_some_and(|earliest| now_ms >= earliest))
@@ -3495,6 +3567,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn calibrated_impact_gather_does_not_finish_at_the_old_deadline() {
+        let (mut world, entity) = admitted();
+        world.settings.logging_mining_duration_percent = 132;
+        let mut content = (*world.content).clone();
+        content.gatherables = content.gatherables.clone().with_impact_ends([VEIN]);
+        world.content = Arc::new(content);
+        world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
+        let gather = world.open_gathers.first().expect("a gather");
+        assert!(gather.waits_for_impact);
+        assert_eq!(gather.client_finish_after_ms, None);
+        assert_eq!(gather.end_ms, NOW + 5_280);
+        assert!(!gather.due(NOW + 5_280, Some(NOW + 4_000)));
+        assert!(gather.due(NOW + 5_300, Some(NOW + 5_300)));
+        world.cancel_gather(entity, 1, NOW + 4_000);
+        assert_eq!(mining(&world, entity), 0);
+    }
+
+    #[test]
     fn calibrated_mining_keeps_work_at_the_adjusted_rate_on_interrupt() {
         let (mut world, entity) = admitted();
         world.settings.logging_mining_duration_percent = 132;
@@ -3763,6 +3853,70 @@ pub(crate) mod tests {
         world.gathers_due(NOW + GATHER_TICK_MS);
         assert!(world.open_gathers.is_empty());
         assert_eq!(mining(&world, entity), 64, "the gather's experience");
+    }
+
+    /// A gather that waits for an impact ends at the first impact that starts at or after its
+    /// end, not at its end nor at an impact that started before it; with no impact it ends
+    /// [`IMPACT_WAIT_LIMIT_MS`] after its end. One that waits for none ends at its end.
+    #[test]
+    fn a_gather_that_waits_for_impact_ends_at_the_first_impact_after_its_work() {
+        const END_MS: u64 = NOW + 6_587;
+        const SWING_MS: u64 = 1_700;
+        let (mut world, entity) = admitted();
+        world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
+        let mut gather = world.open_gathers.first().cloned().expect("a gather");
+        gather.end_ms = END_MS;
+        gather.waits_for_impact = true;
+        let mut impacts = GatherImpacts::default();
+        impacts.note(true, END_MS - SWING_MS / 2);
+        assert!(
+            !gather.due(END_MS, impacts.last_start_ms()),
+            "an impact before the end"
+        );
+        impacts.note(true, END_MS + 1);
+        assert!(
+            !gather.due(END_MS + 1, impacts.last_start_ms()),
+            "the same impact still holds"
+        );
+        impacts.note(false, END_MS + SWING_MS / 2);
+        assert!(!gather.due(END_MS + SWING_MS / 2, impacts.last_start_ms()));
+        impacts.note(true, END_MS + SWING_MS);
+        assert!(gather.due(END_MS + SWING_MS, impacts.last_start_ms()));
+        assert!(!gather.due(END_MS + IMPACT_WAIT_LIMIT_MS - 1, None));
+        assert!(
+            gather.due(END_MS + IMPACT_WAIT_LIMIT_MS, None),
+            "no swing plays"
+        );
+        gather.waits_for_impact = false;
+        assert!(gather.due(END_MS, None));
+        assert!(!gather.due(END_MS - 1, None));
+    }
+
+    /// The test vein ends at an impact only when its data says so (`WaitForImpact`).
+    #[test]
+    fn a_tool_gather_waits_for_impact_only_where_its_gatherable_does() {
+        let (mut world, entity) = admitted();
+        world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
+        assert!(
+            !world
+                .open_gathers
+                .first()
+                .expect("a gather")
+                .waits_for_impact,
+            "the test vein's data waits for none"
+        );
+        world.open_gathers.clear();
+        let mut content = (*world.content).clone();
+        content.gatherables = content.gatherables.clone().with_impact_ends([VEIN]);
+        world.content = Arc::new(content);
+        world.gather_open_world(entity, NUMBER, request(2, 0x11, VEIN), &[], NOW);
+        assert!(
+            world
+                .open_gathers
+                .first()
+                .expect("a gather")
+                .waits_for_impact
+        );
     }
 
     #[test]

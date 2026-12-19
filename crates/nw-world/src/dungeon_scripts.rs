@@ -18,7 +18,7 @@ use nw_content::layout::{ContentLayout, DUNGEON_SCRIPTS, write_atomic};
 use nw_formats::objectstream::lowercase_crc32;
 
 use crate::collision::{Affine, Geometry, shape_contains};
-use crate::level_script::{DifficultyRewards, SpawnerRules};
+use crate::level_script::{DifficultyRewards, ParticipantTracker, SpawnerRules};
 use crate::records::PatrolPath;
 use crate::slice_data::GUID_LEN;
 
@@ -528,6 +528,9 @@ pub struct Encounter {
     /// Its rewards by difficulty (a corrupted breach's root).
     #[serde(default)]
     pub rewards: Option<DifficultyRewards>,
+    /// Its root's participant tracker; `None` for a root without one, or in an older table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub participant_tracker: Option<ParticipantTracker>,
     /// The type of its world map point, as its root names it (Observed: the corrupted breach
     /// roots, 8001 minor monolith to 8009 the small major portals); `None` for an encounter
     /// without one, or in an older table.

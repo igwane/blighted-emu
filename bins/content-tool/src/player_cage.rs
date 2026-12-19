@@ -28,7 +28,7 @@ use nw_formats::mannequin::{
 };
 use nw_formats::mannequin_motion::BodyMotion;
 use nw_formats::objectstream::{Element, lowercase_crc32};
-use nw_sim_core::cage_runner::JUMP_LANDED_FRAGMENTS;
+use nw_sim_core::cage_runner::{JUMP_LANDED_FRAGMENTS, STRAFE_JUMP_LANDED_FRAGMENTS};
 
 use crate::error::ToolError;
 use crate::player_abilities::{AbilityRows, list_of, possible_tags, row_root, tags_set_in};
@@ -197,8 +197,9 @@ fn plays_emote(activities: &[StateActivity]) -> bool {
 ///   the fragment of every enabled emote of `tables` ([`EmoteTable`]; `start_fragment`). Without
 ///   its row the runner knows no length, loop or marker of the emote;
 /// - as they land from the jump, the jump's landing of their own fragment
-///   ([`JUMP_LANDED_FRAGMENTS`]: `Land_SprintV2` for `Land_Sprint`; `start_fragment`). Without
-///   its row the runner plays the landing on its own fragment's length and markers.
+///   ([`JUMP_LANDED_FRAGMENTS`]: `Land_SprintV2` for `Land_Sprint`), and the strafe jump's
+///   ([`STRAFE_JUMP_LANDED_FRAGMENTS`]: `Land_Strafe` for `Land_Sprint`; `start_fragment`).
+///   Without its row the runner plays the landing on its own fragment's length and markers.
 fn in_place_fragments(
     list: &ActionList,
     tables: &Tables,
@@ -254,6 +255,7 @@ fn in_place_fragments(
                 .chain(
                     JUMP_LANDED_FRAGMENTS
                         .iter()
+                        .chain(&STRAFE_JUMP_LANDED_FRAGMENTS)
                         .filter(|(own, _)| own.eq_ignore_ascii_case(&action.fragment))
                         .map(|(_, landed)| *landed),
                 )
@@ -686,8 +688,9 @@ mod tests {
     }
 
     /// The sprint landing (`playeractions_fall`: `Land_Sprint`) takes the jump's landing
-    /// `Land_SprintV2`, so the list mines its row; the other landings take none (retail
-    /// 2026-12-14: after `JumpV2` the client played `Land_SprintV2` in 3,903 sprint landings).
+    /// `Land_SprintV2` and the strafe jump's `Land_Strafe`, so the list mines their rows; the
+    /// other landings take none (retail 2026-12-14: after `JumpV2` the client played
+    /// `Land_SprintV2` in 3,903 sprint landings; after `Jump_Strafe`, `Land_Strafe` in 73).
     #[test]
     fn the_sprint_landing_takes_the_jump_s_landing() {
         const LIST: &str = r#"<ActionList><Actions>
@@ -697,7 +700,10 @@ mod tests {
         let list = ActionList::parse(LIST).expect("list");
         assert_eq!(
             in_place_fragments(&list, &Tables::default(), &[]),
-            [("Land_Sprint".to_owned(), "Land_SprintV2".to_owned())]
+            [
+                ("Land_Sprint".to_owned(), "Land_SprintV2".to_owned()),
+                ("Land_Sprint".to_owned(), "Land_Strafe".to_owned())
+            ]
         );
     }
 

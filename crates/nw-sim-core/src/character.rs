@@ -105,16 +105,33 @@ const MOUNT_CAPSULE_HALF_LINE_M: f32 = 1.0;
 /// (`slices/player.dynamicslice` `m_stepUpMaxDetectionHeight` 1.3): the traversal's step-up and
 /// vault look no higher ([`crate::traversal`]).
 pub const WALL_HEIGHT_M: f32 = FLOOR_SEARCH_ABOVE_M;
-/// The upward speed of a jump, m/s, and the pull down while in the air, m/s² (Observed: a least
-/// squares fit of a retail standing jump on flat ground, newchar record 24187, 22 states, root
-/// mean square 0.03 m; two more jumps gave 5.26 and 5.49 m/s, 14.8 and 15.5 m/s²).
+/// The upward speed of a jump, m/s, and the pull down while it rises, m/s²; a standing jump keeps
+/// the pull to its landing (Observed: a least squares fit of a retail standing jump on flat
+/// ground, newchar record 24187, 22 states, root mean square 0.03 m; two more jumps gave 5.26 and
+/// 5.49 m/s, 14.8 and 15.5 m/s²). The rise of a moving jump fits it too: 185 retail moving jumps
+/// of the own ledgers (retail server places) rose 0.99 m in 0.333 s, a median 5.50 m/s and
+/// 15.1 m/s².
 pub const JUMP_SPEED_MPS: f32 = 5.48;
 /// See [`JUMP_SPEED_MPS`].
 pub const GRAVITY_MPS2: f32 = 15.24;
-/// The pull down on a body that falls without a jump, m/s² (Observed: a least squares fit of the
-/// retail drop into the tutorial sea after the server put the player 7.6 m above it, newchar
-/// records 3073 to 3108, 36 places, root mean square 0.007 m; the jump's pull is stronger).
+/// The pull down on a body that falls without a jump, and on a moving jump from its top, m/s²
+/// (Observed: a least squares fit of the retail drop into the tutorial sea after the server put
+/// the player 7.6 m above it, newchar records 3073 to 3108, 36 places, root mean square 0.007 m).
+/// A moving jump falls from its top as from an edge ([`MOVING_JUMP_PULL`]). Observed: the retail
+/// server places of 170 moving jumps of the own ledgers (`seqmine-2026-11-17`) that fell 0.8 m
+/// or more from their top fell at a median 9.71 m/s² (middle half 9.28 to 9.94); the retail
+/// client (own trace `20261217a`, record 3652) fell at 9.8 m/s² from the top of a running jump
+/// off the ledge that the live test of 2026-12-18 02:30 UTC jumped from (records 3853 and 4076),
+/// where the server kept the rise's pull, landed a record before the client and took it over
+/// into its landing roll in the air.
 pub const FALL_GRAVITY_MPS2: f32 = 9.76;
+/// The pulls of a moving jump with no jump pad: the jump's while it rises, a fall's from its top
+/// ([`FALL_GRAVITY_MPS2`]). A standing jump's clip (`Jump_Standing`) moves the body to 867 ms
+/// (`Enable_Gravity`), past its landing; a moving jump's (`Jump`) to 400 ms, near its top.
+const MOVING_JUMP_PULL: AirPull = AirPull {
+    rising_mps2: GRAVITY_MPS2,
+    falling_mps2: FALL_GRAVITY_MPS2,
+};
 /// The scales of a pad jump's rise for each `JumpModType`, along the ground plane and up
 /// (Observed: `FUN_1418cb800` builds the client's jump table, keyed by the CRC-32 of the lowercase
 /// type name; `FUN_1423f5430` reads its first vector through `FUN_142150ae0` each update, times
@@ -180,6 +197,14 @@ pub const BLOCK_BACK_SPEED_MPS: f32 = 1.65;
 /// median of 349 forward records of hatchet, musket and bow aims, where the forward block speed
 /// gave 2.00 m/s and pulled the client back).
 pub const AIM_SPEED_MPS: f32 = 1.65;
+/// How fast an aiming body speeds up, m/s² (`playeractions_nav.actionlist`, aim row
+/// `Aiming_Or_Shooting` `Accel` 12). Observed (retail client traces 2026-12-16 a, b and d): 58
+/// of 58 aimed walk starts rose by 0.36 to 0.42 m/s a record (0.39, 0.81, 1.20, 1.59, 1.65).
+pub const AIM_ACCELERATION_MPS2: f32 = 12.0;
+/// How fast an aiming body with a move key slows to the aim speed, m/s² (aim row `Decel` 35).
+/// Observed (retail client traces 2026-12-16 a, b and d): 7 of 7 aims from a sprint fell by
+/// 1.1 to 1.2 m/s a record (5.5, 4.35, 3.15, 1.98, 1.65).
+pub const AIM_DECELERATION_MPS2: f32 = 35.0;
 /// How fast the speed rises and falls while blocking, m/s² (`Block_Nav_Speed` `Accel` and `Decel`
 /// 25).
 pub const BLOCK_ACCELERATION_MPS2: f32 = 25.0;
@@ -347,12 +372,19 @@ const AIR_CTRL_BACK_SHARE: f32 = 1.8 / SPRINT_SPEED_MPS;
 /// The cosine between a record's key way and the body's heading under which the keys turn the
 /// body (the velocity steps toward the new way at a turn's rate).
 const TURN_DOT_MAX: f32 = 0.999;
-/// How fast a turn of the keys under a right angle steps the velocity toward the new way, m/s²
-/// (the live records of the turn rule in [`Character::key_step`]).
+/// How fast a turn of the camera or the stick under a right angle steps the velocity toward the
+/// new way, m/s² (Inferred from the live records of key turns in [`Character::key_step`]).
 const SPRINT_TURN_ACCEL_MPS2: f32 = 42.0;
-/// How fast a turn of the keys past a right angle steps the velocity toward the new way, m/s²
-/// (the live records of the turn rule in [`Character::key_step`]).
+/// How fast a turn of the camera or the stick past a right angle steps the velocity toward the
+/// new way, m/s² (Inferred from the live records of key turns in [`Character::key_step`]).
 const SHARP_TURN_ACCEL_MPS2: f32 = 84.0;
+/// The time a turn of the move keys takes to bring the velocity to the new way, s: the turn's
+/// rate is the velocity change it needs over this time, set when the keys change and kept to the
+/// turn's end. Observed (retail key ledgers, 2026-12-15 scan of 1,183: 8,871 key turns of 30 to
+/// 99 degrees from a run that followed the old keys): the ways after the first and second records
+/// fit 0.085 s best (8.7 degrees root mean square; each 10-degree size alone 0.080 to 0.100 s),
+/// where the old two rates (42 m/s² under a right angle, 84 past it) gave 9.9 degrees.
+const KEY_TURN_BLEND_S: f32 = 0.085;
 /// The forward root of the step-up clip (`unarmed_stepup`, anim start 0.05 s, 0.75 s): frame and
 /// distance, m; linear between keys.
 const STEP_UP_FORWARD_ROOT: [(u8, f32); 15] = [
@@ -945,21 +977,6 @@ impl MountPace {
 }
 
 impl MountPaces {
-    /// The fastest its rider can go: the fastest surface's run with the dash, m/s.
-    pub fn top_speed_mps(&self) -> f32 {
-        [
-            self.on_road,
-            self.off_road,
-            self.very_shallow_water,
-            self.shallow_water,
-            self.deep_water,
-        ]
-        .iter()
-        .map(|pace| pace.run_mps)
-        .fold(0.0, f32::max)
-            * self.dash_speed_scale.max(1.0)
-    }
-
     /// The speeds of `surface`.
     const fn on(&self, surface: MountSurface) -> MountPace {
         match surface {
@@ -1362,6 +1379,23 @@ enum Vertical {
     Falling(f32),
 }
 
+/// The pulls down on a body in the air, m/s²: while it rises, and from its top on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AirPull {
+    rising_mps2: f32,
+    falling_mps2: f32,
+}
+
+impl AirPull {
+    /// The same pull up and down.
+    const fn even(pull_mps2: f32) -> Self {
+        Self {
+            rising_mps2: pull_mps2,
+            falling_mps2: pull_mps2,
+        }
+    }
+}
+
 /// A player's character as the server moves it.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Character {
@@ -1445,6 +1479,12 @@ pub struct Character {
     /// The last record's motion was the keys' ([`Character::key_step`]): keys that reverse it
     /// slow it first. A dodge's, a landing's, a step-up's or an action's motion is none.
     keys_moved: bool,
+    /// The move keys (forward, right) of the last [`Character::key_step`] record.
+    #[serde(default)]
+    turn_keys: (i8, i8),
+    /// The rate of the turn of the move keys under way, m/s² ([`KEY_TURN_BLEND_S`]).
+    #[serde(default)]
+    key_turn_mps2: Option<f32>,
     /// A land dodge ended on the previous record (the next key record may brake along the dodge
     /// heading if reversing, or stop immediately at `0 m/s` if a fast roll ends with no keys).
     just_dodged: bool,
@@ -1494,9 +1534,14 @@ pub struct Character {
     /// Remaining ticks (2 -> 1 -> 0) of `Sprint_180` root-motion push-off (`3.35 -> 5.50 m/s`,
     /// live 2026-12-05 `live-20261205b` c=609..611, c=658..660, c=708..710).
     sprint_180_exit: u8,
-    /// Ticks remaining before a brief-stop side reversal enters its [`Sprint180Root`] slide: the
-    /// record after the new side's key when sheathed, `T0+5` after a drawn 1-record stop.
-    sheathed_180_wait: Option<u8>,
+    /// A side reversal after a brief stop waits for the runner's side sprint 180
+    /// ([`Self::set_sprint_180_turns`]) to enter its [`Sprint180Root`] slide.
+    stop_180_pending: bool,
+    /// The runner plays a side sprint 180 (`Sprint_RightToLeft_180`, `Sprint_LeftToRight_180`)
+    /// in this record ([`Self::set_sprint_180_turns`]).
+    sprint_180_turns: bool,
+    /// The runner started its side sprint 180 in this record.
+    sprint_180_starts: bool,
     /// Consecutive key-release stop ticks on the ground (0 while moving).
     stop_ticks: u8,
     /// Resuming movement in a new direction while still coasting from a `Nav_Stop` (`stop_ticks > 0`):
@@ -1769,6 +1814,10 @@ pub struct ActionMotion {
     /// the keys a speed ([`AbilityKeys`]): the keys move the body at that speed, and the
     /// ability's fragment root does not hold it.
     pub ability_keys: Option<AbilityKeys>,
+    /// The key speed of the free move action's row while the bow's hip shot plays
+    /// (`Bow_Hipfire_Movespeed`: 2.25 m/s, `Accel` and `Decel` 25): the keys move the body at
+    /// that speed, rising and falling at its brake (the row's `Accel` and `Decel` are equal).
+    pub hip_fire_keys: Option<AbilityKeys>,
 }
 
 /// The key motion of an ability step that the keys move (`CharacterRelativeMovement` with a
@@ -2516,6 +2565,8 @@ impl Character {
             base_idle: false,
             was_blocking: false,
             keys_moved: false,
+            turn_keys: (0, 0),
+            key_turn_mps2: None,
             just_dodged: false,
             just_dodged_back: false,
             post_dodge_decel: false,
@@ -2530,7 +2581,9 @@ impl Character {
             sprint_180_step: None,
             sprint_180_braking: false,
             sprint_180_exit: 0,
-            sheathed_180_wait: None,
+            stop_180_pending: false,
+            sprint_180_turns: false,
+            sprint_180_starts: false,
             stop_ticks: 0,
             resuming_from_stop: false,
             stopped_from_short: false,
@@ -2545,6 +2598,15 @@ impl Character {
     /// turned back the other way slides by it.
     pub const fn set_sprint_180_root(&mut self, root: Option<Sprint180Root>) {
         self.sprint_180_root = root;
+    }
+
+    /// Whether the runner plays a side sprint 180 in this record: a side reversal after a brief
+    /// stop slides from the record the runner starts it in, as retail's body does (retail run
+    /// `rapid-movement-and-weapons`, 2026-12-16: the slide speed, 6.9 to 7.4 m/s, comes in the
+    /// 180's first record, after one record of `Strafe` at 2.8 to 3.2 m/s).
+    pub const fn set_sprint_180_turns(&mut self, turns: bool) {
+        self.sprint_180_starts = turns && !self.sprint_180_turns;
+        self.sprint_180_turns = turns;
     }
 
     /// It gets on a mount with `paces`.
@@ -2573,11 +2635,6 @@ impl Character {
     /// Whether it rides a mount.
     pub const fn is_mounted(&self) -> bool {
         self.mount.is_some()
-    }
-
-    /// The fastest its mount can go ([`MountPaces::top_speed_mps`]); `None` on foot.
-    pub fn mount_top_speed_mps(&self) -> Option<f32> {
-        self.mount.map(|mounted| mounted.paces.top_speed_mps())
     }
 
     /// Its mount dashes, or stops dashing.
@@ -2660,11 +2717,6 @@ impl Character {
     /// Whether it is in a land dodge.
     pub const fn is_dodging(&self) -> bool {
         self.dodge.is_some()
-    }
-
-    /// Whether it comes down in a jump: past the top of it.
-    pub fn is_past_jump_top(&self) -> bool {
-        matches!(self.vertical, Vertical::Jumping(rise) if rise < 0.0)
     }
 
     /// Whether it stands on a floor: not in a jump and not falling.
@@ -2782,7 +2834,12 @@ impl Character {
     /// movement key the client's body stood in 7,491 of 7,542 records; each of the other 51 was
     /// one record's jump, a pull-in of the live server. A right-click aim cut a sprint's
     /// `Nav_Stop` to `Idle` (record 4716 of `test-20261208c`) and the client stood at once where
-    /// ours slid on 0.16 m.
+    /// ours slid on 0.16 m. The runner steps before the body in each record, so `Idle` with a
+    /// movement key held is a record in which the runner refused every move action: the bag
+    /// over its limit (`IfEncumbered` in `Nav`, `Nav_Start`, `Sprint_Start` and `Dodge` of the
+    /// retail lists, build 25810808), or a control that stops it (`IfCanNav`). Observed (local
+    /// retail-bot run 2026-12-15, a character with 100 bag items): the runner stayed in `Idle`
+    /// while ours moved the body at 5.5 m/s on the keys.
     pub const fn set_base_idle(&mut self, base_idle: bool) {
         self.base_idle = base_idle;
     }
@@ -3075,6 +3132,7 @@ impl Character {
         };
         self.keys_moved = by_keys;
         if !by_keys {
+            self.key_turn_mps2 = None;
             self.moving_back = false;
             self.sprint_180_step = None;
             self.sprint_180_braking = false;
@@ -3151,48 +3209,65 @@ impl Character {
                 } else {
                     self.walk(&mut next, distance, ground, (swim, climbs));
                 }
-                // A floor that fell away under the wind-up is a fall, not the jump.
-                if !matches!(self.vertical, Vertical::Falling(_)) {
-                    self.vertical = match left.saturating_sub(1) {
-                        0 => {
-                            let scale = self.launch.unwrap_or(PLAIN_JUMP);
-                            if !standing && dt_s > 0.0 {
-                                // The jump keeps the ground plane's share of the speed it lifts
-                                // with: on a slope less than its speed along the floor; a jump
-                                // pad scales it.
-                                self.speed_mps = start.horizontal_distance(next) / dt_s
-                                    + JUMP_ROOT_SPEED_MPS * (scale.along - 1.0);
-                                self.jump_speed_mps = self.speed_mps;
-                                self.jump_liftoff_vel = [
-                                    self.heading[0] * self.speed_mps,
-                                    self.heading[1] * self.speed_mps,
-                                ];
-                            }
-                            Vertical::Jumping(JUMP_SPEED_MPS * scale.up)
-                        }
-                        left => Vertical::WindUp { left, standing },
-                    };
+                // A floor that falls away under the wind-up does not end the jump: the body
+                // holds its height and the jump lifts off at the wind-up's end. Observed (the
+                // retail client traces, own jumps): 0 of 39 jumps went from the jump (state 13)
+                // to a fall before they landed, 9 of them over drops of 1.2 to 5.4 m; live
+                // 2026-12-17 records 6361 to 6371: a jump off a porch edge, ours turned it into
+                // a fall and the client was taken over into it. How retail holds the height
+                // over the drop is Unknown.
+                if matches!(self.vertical, Vertical::Falling(_)) {
+                    next.z = start.z;
                 }
+                self.vertical = match left.saturating_sub(1) {
+                    0 => {
+                        let scale = self.launch.unwrap_or(PLAIN_JUMP);
+                        if !standing && dt_s > 0.0 {
+                            // The jump keeps the ground plane's share of the speed it lifts
+                            // with: on a slope less than its speed along the floor; a jump
+                            // pad scales it.
+                            self.speed_mps = start.horizontal_distance(next) / dt_s
+                                + JUMP_ROOT_SPEED_MPS * (scale.along - 1.0);
+                            self.jump_speed_mps = self.speed_mps;
+                            self.jump_liftoff_vel = [
+                                self.heading[0] * self.speed_mps,
+                                self.heading[1] * self.speed_mps,
+                            ];
+                        }
+                        Vertical::Jumping(JUMP_SPEED_MPS * scale.up)
+                    }
+                    left => Vertical::WindUp { left, standing },
+                };
             }
             Vertical::Jumping(rise) => {
                 next = stop_at_side_in_air(ground, start, next, self.capsule_shape());
                 let scale = self.launch.unwrap_or(PLAIN_JUMP);
-                self.vertical =
-                    match self.fly(&mut next, rise, GRAVITY_MPS2 * scale.up, dt_s, ground) {
-                        None => Vertical::Grounded,
-                        // A pad jump's rise ends at its top: from there it falls as from an edge,
-                        // at the plain jump's speed down.
-                        Some(rise) if self.launch.is_some() && rise <= 0.0 => {
-                            self.pad_fall = true;
-                            Vertical::Falling(rise / scale.up)
-                        }
-                        Some(rise) => Vertical::Jumping(rise),
-                    };
+                let pull = if self.moving_jump && self.launch.is_none() {
+                    MOVING_JUMP_PULL
+                } else {
+                    AirPull::even(GRAVITY_MPS2 * scale.up)
+                };
+                self.vertical = match self.fly(&mut next, rise, pull, dt_s, ground) {
+                    None => Vertical::Grounded,
+                    // A pad jump's rise ends at its top: from there it falls as from an edge,
+                    // at the plain jump's speed down.
+                    Some(rise) if self.launch.is_some() && rise <= 0.0 => {
+                        self.pad_fall = true;
+                        Vertical::Falling(rise / scale.up)
+                    }
+                    Some(rise) => Vertical::Jumping(rise),
+                };
             }
             Vertical::Falling(rise) => {
                 next = stop_at_side_in_air(ground, start, next, self.capsule_shape());
                 self.vertical = self
-                    .fly(&mut next, rise, FALL_GRAVITY_MPS2, dt_s, ground)
+                    .fly(
+                        &mut next,
+                        rise,
+                        AirPull::even(FALL_GRAVITY_MPS2),
+                        dt_s,
+                        ground,
+                    )
                     .map_or(Vertical::Grounded, Vertical::Falling);
             }
         }
@@ -3265,6 +3340,10 @@ impl Character {
             self.heading = [way[0] / distance, way[1] / distance];
         }
         self.speed_mps = distance / dt_s;
+        // The roll ends the sprint's travel mode (`Sprint_TravelMode`), so the road boost counts
+        // its 3 s again from the sprint after it (retail bow window `Playthrough_Part_06`: a roll
+        // at d606, the sprint again at d615, the road speed 6.3 m/s from d671).
+        self.sprint_s = 0.0;
         self.dodge = Some(Dodge {
             is_back: dodge.is_back || step.back,
             moved: true,
@@ -3421,8 +3500,14 @@ impl Character {
         const SHORT_STOP_DECEL_MPS2: f32 = 25.0;
         const SHORT_STOP_S: f32 = 0.27;
         const REVERSE_DOT_MAX: f32 = -0.85;
+        /// The longest stop, in records, after which a side reversal still waits for the runner's
+        /// side sprint 180 (`live-20261206a` c=7506 and c=7553: the 180 after 4 to 6 records).
+        const BRIEF_STOP_MAX_RECORDS: u8 = 6;
 
         let before_mps = self.speed_mps;
+        let keys = (intent.forward, intent.right);
+        let keys_turned = std::mem::replace(&mut self.turn_keys, keys) != keys;
+        let key_turn_mps2 = self.key_turn_mps2.take();
         let just_dodged = std::mem::take(&mut self.just_dodged);
         let just_dodged_back = std::mem::take(&mut self.just_dodged_back);
         if self.posture_change_s > 0.0 {
@@ -3524,8 +3609,8 @@ impl Character {
             // c=1313..1328).
             return self.stand_still();
         }
-        // The base layer's `Idle` with no movement key stands ([`Character::set_base_idle`]).
-        if self.base_idle && !intent.moves() && !dashing && !self.swimming && self.mount.is_none() {
+        // The base layer's `Idle` stands the body, keys held or not ([`Character::set_base_idle`]).
+        if self.base_idle && !dashing && !self.swimming && self.mount.is_none() {
             return self.stand_still();
         }
         let just_blocked = intent.block && !self.was_blocking;
@@ -3543,11 +3628,44 @@ impl Character {
         };
         let heading = way.map(|way| self.fall_steered(way, dt_s));
         let pace = self.pace(intent, dashing, wading);
+        // The brake of a stop: a drawn weapon's stop decelerates at `18.5 m/s²` for a full sprint
+        // stop and `25 m/s²` after its first record for a short one (`sprint_s < 0.27 s`); others
+        // at the pace's deceleration.
+        let drawn_stop = self.faces_camera && standing_free && intent.stick.is_none();
+        let stop_decel_mps2 = |stopped_from_short: bool, past_first_record: bool| {
+            if !drawn_stop || stopped_from_short && !past_first_record {
+                pace.deceleration_mps2
+            } else if stopped_from_short {
+                SHORT_STOP_DECEL_MPS2
+            } else {
+                FULL_STOP_DECEL_MPS2
+            }
+        };
         let target = if heading.is_some() {
             pace.speed_mps
         } else {
             0.0
         };
+        let aiming = intent.block && !self.blocks_not_aims;
+        let aims_on_foot = aiming
+            && self.posture == Posture::Stand
+            && self.is_grounded()
+            && !dashing
+            && !self.swimming
+            && !wading
+            && self.mount.is_none();
+        if just_dodged && aims_on_foot {
+            // A roll that hands over to the aim leaves the body still in the aim's first record;
+            // the aim walk speeds up from there. Observed (retail client traces 2026-12-16 b and
+            // d): 16 of 16 rolls into the aim moved 0.00 m in the first strafe record, then
+            // 0.36 to 0.47, 0.8 and 1.2 m/s, from roll speeds of 6.7 to 8.9 m/s. Live
+            // 2026-12-17 20:19:26 UTC (records 3505 to 3513): ours slid on from 7.3 m/s, the
+            // client was pulled ahead and sprinted out of its aim.
+            self.stand_still();
+            self.heading = heading.unwrap_or(self.heading);
+            self.speed_mps = (pace.acceleration_mps2 * dt_s).min(target);
+            return 0.0;
+        }
         if self.blocks_not_aims
             && just_blocked
             && self.posture == Posture::Stand
@@ -3569,7 +3687,7 @@ impl Character {
             self.sprint_180_step = None;
             self.sprint_180_braking = false;
             self.sprint_180_exit = 0;
-            self.sheathed_180_wait = None;
+            self.stop_180_pending = false;
             self.stop_ticks = 0;
             self.resuming_from_stop = false;
             self.was_accelerating = false;
@@ -3654,70 +3772,37 @@ impl Character {
         }
         let reverses = heading.is_some_and(|way| {
             !dashing
-                && (self.keys_moved || just_dodged || self.dodge_braking)
+                && (self.keys_moved || just_dodged || self.dodge_braking || self.sprint_180_starts)
                 && self.speed_mps > 0.0
                 && way[0] * self.heading[0] + way[1] * self.heading[1] < REVERSE_DOT_MAX
         });
         if !reverses {
-            self.sheathed_180_wait = None;
+            self.stop_180_pending = false;
         }
         if reverses {
             // A direct pure side-sprint 180° reversal plays the `Sprint_180` root-motion curve
             // ([`Sprint180Root`], sliding `0.98 m` over 9 ticks then pushing off
             // `0.07 -> 3.33 -> 5.48 m/s`; live 2026-12-05 `live-20261205d` c=754, 834, 2304).
-            // A side reversal across a brief `Nav_Stop` (`stop_ticks` in `1..=6`,
-            // `speed_mps >= 1.0`) brakes in the record of the new side's key and starts its
-            // [`Sprint180Root`] slide in the next record when sheathed, and at `T0+5` when drawn
-            // (`live-20261205j` c=6219..6224, c=1845..1850). A pad's stick to the side is the
-            // side key: its intent keeps the stick only while the stick strafes, and the runner
-            // plays the turn for it as for the keys.
+            // A side reversal across a brief `Nav_Stop` (`stop_ticks` in
+            // `1..=BRIEF_STOP_MAX_RECORDS`, `speed_mps >= 1.0`) brakes until the runner starts
+            // the side sprint 180, and slides from that record ([`Self::set_sprint_180_turns`]).
+            // A pad's stick to the side is the side key: its intent keeps the stick only while
+            // the stick strafes, and the runner plays the turn for it as for the keys.
             let pure_side = standing_free
                 && self.may_sprint()
                 && intent.forward == 0
                 && intent.right != 0
                 && !just_dodged
                 && !self.dodge_braking;
-            let brief_stop_fire = if pure_side {
-                if let Some(wait) = self.sheathed_180_wait {
-                    if wait == 0 {
-                        self.sheathed_180_wait = None;
-                        true
-                    } else {
-                        self.sheathed_180_wait = Some(wait - 1);
-                        false
-                    }
-                } else if self.faces_camera && self.stop_ticks == 1 && self.speed_mps >= 1.0 {
-                    // Drawn 1-tick brief-stop side reversal fires its slide at T0+5
-                    // (`live-20261205j` c=6219..6224, c=1845..1850).
-                    let wait = 5_u8.saturating_sub(self.stop_ticks);
-                    self.sheathed_180_wait = Some(wait - 1);
-                    false
-                } else if (if self.faces_camera {
-                    (4..=6).contains(&self.stop_ticks)
-                } else {
-                    (1..=6).contains(&self.stop_ticks)
-                }) && self.speed_mps >= 1.0
-                {
-                    // Drawn 4..6-tick stop (`Nav_Stop` past `100 ms` `CanTransition`): client plays
-                    // 1 tick of `Strafe` then enters `Sprint_*_180` (`live-20261206a` c=7506->7507
-                    // `v=1.8 -> 7.1 -> 6.5`, c=7553->7554; matches `SlayerTrack` `TURN_180_STOP_MAX_RECORDS=6`).
-                    // Sheathed, after any stop of 1..6 records: the runner starts the turn's
-                    // fragment in the record of the new side's key (the client's layer start
-                    // counter is that record), and the clip's root moves the body from the next
-                    // record (live 2026-12-11 sim-3 with the client trace: key and slide records
-                    // 59145/59146, 62851/62852, 62898/62899, 62993/62994 at 12:50-12:52 UTC and
-                    // 31854/31855, 31876/31877 at 13:11 UTC, after 5, 2, 1, 2, 1 and 3 stop
-                    // records).
-                    self.sheathed_180_wait = Some(0);
-                    false
-                } else {
-                    false
-                }
+            if pure_side {
+                self.stop_180_pending |= (1..=BRIEF_STOP_MAX_RECORDS).contains(&self.stop_ticks)
+                    && self.speed_mps >= 1.0;
             } else {
-                self.sheathed_180_wait = None;
-                false
-            };
-            let direct_180 = self.speed_mps > 4.5 && self.sprint_s >= 0.067;
+                self.stop_180_pending = false;
+            }
+            let brief_stop_fire = self.sprint_180_starts;
+            let direct_180 =
+                !self.stop_180_pending && self.speed_mps > 4.5 && self.sprint_s >= 0.067;
             if pure_side
                 && (direct_180 || brief_stop_fire)
                 && let Some(way) = heading
@@ -3732,7 +3817,7 @@ impl Character {
                 self.dodge_braking = false;
                 self.sprint_180_braking = false;
                 self.sprint_180_exit = 0;
-                self.sheathed_180_wait = None;
+                self.stop_180_pending = false;
                 self.stop_ticks = 0;
                 self.was_accelerating = false;
                 self.last_moved_mps = v0;
@@ -3753,8 +3838,13 @@ impl Character {
             {
                 self.sprint_180_braking = true;
             }
+            // A reversal that waits for the runner's 180 keeps the stop's brake, as retail's
+            // `Nav_Stop` does to its end (retail run `rapid-movement-and-weapons`, 2026-12-16:
+            // 4.86, 4.21, 3.56 m/s in the stop's records after the new side's key).
             let decel = if from_dodge {
                 DODGE_REVERSE_DECEL_MPS2
+            } else if self.stop_180_pending {
+                stop_decel_mps2(self.stopped_from_short, true)
             } else {
                 pace.deceleration_mps2
             };
@@ -3842,14 +3932,15 @@ impl Character {
                 && dot < TURN_DOT_MAX
             {
                 // Non-reversal direction turns (both sheathed and drawn, e.g. W+A -> W, W -> W+A,
-                // W -> A, D -> S+D) step the 2D velocity vector toward `way * target` at `42 m/s²`
-                // (`84 m/s²` for obtuse `> 90°` turns, `25 m/s²` when entering back-strafe, and
-                // `20 m/s²` while decelerating out of a non-back dodge) instead of teleporting
-                // `self.heading` in one tick (live 2026-12-05 `live-20261205b` c=378..388,
-                // c=1082..1102; `live-20261205c` c=356..357, c=930, c=1081..1085; `live-20261205e`
-                // c=2092..2093, c=2510..2515). A pad's stick turns at the same rates. Inferred:
-                // the client moves the body by the same motion entries for the keys and the
-                // stick (the stick's move replaces the keys': `FUN_142565c50`,
+                // W -> A, D -> S+D) step the 2D velocity vector toward `way * target`: a turn of
+                // the move keys in [`KEY_TURN_BLEND_S`], a turn of the camera or the stick at
+                // `42 m/s²` (`84 m/s²` for obtuse `> 90°` turns), `25 m/s²` when entering
+                // back-strafe, and `20 m/s²` while decelerating out of a non-back dodge, instead of
+                // teleporting `self.heading` in one tick (live 2026-12-05 `live-20261205b`
+                // c=378..388, c=1082..1102; `live-20261205c` c=356..357, c=930, c=1081..1085;
+                // `live-20261205e` c=2092..2093, c=2510..2515). A pad's stick turns at the same
+                // rates. Inferred: the client moves the body by the same motion entries for the
+                // keys and the stick (the stick's move replaces the keys': `FUN_142565c50`,
                 // `AnalogInputOverride="LeftAnalog"`). Observed (VM 2026-12-14, build e6d07e79, a
                 // pad player's record 20313): with no rate the stick turned the velocity 136
                 // degrees in one record. A horse's stick keeps the horse's own pad turn rates
@@ -3863,18 +3954,27 @@ impl Character {
                 let tgt = [way[0] * target, way[1] * target];
                 let dv = [tgt[0] - cur[0], tgt[1] - cur[1]];
                 let dvn = dv[0].hypot(dv[1]);
-                let rate = if intent.forward < 0 {
-                    BACK_TURN_ACCEL_MPS2
+                let (rate, key_turn) = if intent.forward < 0 {
+                    (BACK_TURN_ACCEL_MPS2, false)
                 } else if from_post_dodge {
-                    pace.deceleration_mps2
+                    (pace.deceleration_mps2, false)
                 } else if self.resuming_from_stop {
-                    pace.acceleration_mps2
+                    (pace.acceleration_mps2, false)
+                } else if intent.stick.is_none() && (keys_turned || key_turn_mps2.is_some()) {
+                    let rate = match key_turn_mps2 {
+                        Some(rate) if !keys_turned => rate,
+                        _ => dvn / KEY_TURN_BLEND_S,
+                    };
+                    (rate, true)
                 } else if dot < 0.0 {
-                    SHARP_TURN_ACCEL_MPS2
+                    (SHARP_TURN_ACCEL_MPS2, false)
                 } else {
-                    SPRINT_TURN_ACCEL_MPS2
+                    (SPRINT_TURN_ACCEL_MPS2, false)
                 };
                 let step = rate * dt_s;
+                if key_turn {
+                    self.key_turn_mps2 = (dvn > step).then_some(rate);
+                }
                 let next = if dvn <= step {
                     tgt
                 } else {
@@ -3923,7 +4023,7 @@ impl Character {
             self.sprint_180_exit = 0;
             self.post_dodge_decel = false;
             self.resuming_from_stop = false;
-            if self.faces_camera && standing_free && intent.stick.is_none() {
+            if drawn_stop {
                 // Drawn-weapon stops decelerate immediately on the key-release tick (8 of 8 stops
                 // in live 2026-12-05 `live-20261205b`: c=379/396/412/425/437/1345/2231/4023), at
                 // `18.5 m/s²` for full sprint stops (`0.725 m` slide, matching retail median
@@ -3934,16 +4034,16 @@ impl Character {
                     }
                     self.stopped_from_short = self.sprint_s < SHORT_STOP_S && self.speed_mps < 4.5;
                 }
-                let decel = if self.stopped_from_short && self.stop_ticks >= 1 {
-                    SHORT_STOP_DECEL_MPS2
-                } else if self.stopped_from_short {
-                    pace.deceleration_mps2
-                } else {
-                    FULL_STOP_DECEL_MPS2
-                };
+                let decel = stop_decel_mps2(self.stopped_from_short, self.stop_ticks >= 1);
                 self.speed_mps = (self.speed_mps - decel * dt_s).max(0.0);
                 self.stop_ticks = self.stop_ticks.saturating_add(1);
                 moved_mps = Some(self.speed_mps);
+            } else if aims_on_foot {
+                // An aim walk stops at once: it moves at its speed in the release's record and
+                // not at all after it. Observed (retail client traces 2026-12-16 a, b and d): 39
+                // of 41 aimed walk stops went from 1.6 m/s to 0.00 m/s in one record.
+                self.speed_mps = 0.0;
+                self.stop_ticks = self.stop_ticks.saturating_add(1);
             } else {
                 self.speed_mps = (self.speed_mps - pace.deceleration_mps2 * dt_s).max(0.0);
                 self.stop_ticks = self.stop_ticks.saturating_add(1);
@@ -3965,7 +4065,9 @@ impl Character {
         // A blocking body that slows moves at its new speed (move physics study 2026-11-21:
         // retail moved 0.000 m, median of 447 block stops, in the record after the release; the
         // block's move rows are `Forced`, `playeractions_nav.actionlist` `Block_Nav_Speed`).
-        let blocking_slows = intent.block && self.speed_mps < before_mps;
+        // An aim keeps the lag of the keys: retail 7 of 7 aims from a sprint moved at the sprint
+        // speed in the aim's first record.
+        let blocking_slows = intent.block && self.blocks_not_aims && self.speed_mps < before_mps;
         let out_mps = if let Some(speed) = moved_mps {
             speed
         } else if blocking_slows {
@@ -3986,15 +4088,18 @@ impl Character {
         if let Some(mounted) = &self.mount {
             return mounted.pace(intent);
         }
+        let way = intent
+            .stick
+            .unwrap_or([f32::from(intent.right), f32::from(intent.forward)]);
         if let Some(keys) = self.ability_keys() {
-            let way = intent
-                .stick
-                .unwrap_or([f32::from(intent.right), f32::from(intent.forward)]);
             return Pace {
                 speed_mps: keys.speed_along(way),
                 acceleration_mps2: ACCELERATION_MPS2,
                 deceleration_mps2: keys.brake_mps2,
             };
+        }
+        if let Some(keys) = self.action_motion.and_then(|motion| motion.hip_fire_keys) {
+            return Pace::even(keys.speed_along(way), keys.brake_mps2);
         }
         let back = intent.forward < 0;
         // A body that may not sprint ([`Self::may_sprint`]) runs.
@@ -4019,10 +4124,15 @@ impl Character {
                 }
             };
         }
+        if intent.block && !self.blocks_not_aims {
+            return Pace {
+                speed_mps: AIM_SPEED_MPS,
+                acceleration_mps2: AIM_ACCELERATION_MPS2,
+                deceleration_mps2: AIM_DECELERATION_MPS2,
+            };
+        }
         if intent.block {
-            let speed = if !self.blocks_not_aims {
-                AIM_SPEED_MPS
-            } else if intent.forward > 0 {
+            let speed = if intent.forward > 0 {
                 BLOCK_SPEED_MPS
             } else {
                 BLOCK_BACK_SPEED_MPS
@@ -4478,7 +4588,8 @@ impl Character {
         next.z = floor_at(next).unwrap_or(floor);
     }
 
-    /// One record in the air: up by `rise`, pulled down by `gravity`, and onto the floor of
+    /// One record in the air: up by `rise`, pulled down by `pull` (its rising pull to the top,
+    /// when the top comes in the record, and its falling pull after it), and onto the floor of
     /// `ground` when it reaches it. Where no floor is known at all (no height data), it stays at
     /// its height: nothing says it may fall. Gives the rise after the record, or `None` when it
     /// landed. A floor counts only up to [`STEP_UP_M`] over the feet (the higher of the feet
@@ -4492,18 +4603,27 @@ impl Character {
         &self,
         next: &mut Position,
         rise: f32,
-        gravity: f32,
+        pull: AirPull,
         dt_s: f32,
         ground: &(impl Ground + ?Sized),
     ) -> Option<f32> {
-        next.z += rise * dt_s - gravity * dt_s * dt_s / 2.0;
+        let rising_s = if rise > 0.0 {
+            (rise / pull.rising_mps2).min(dt_s)
+        } else {
+            0.0
+        };
+        let falling_s = dt_s - rising_s;
+        let rise_at_top = rise - pull.rising_mps2 * rising_s;
+        next.z += rise * rising_s - pull.rising_mps2 * rising_s * rising_s / 2.0
+            + rise_at_top * falling_s
+            - pull.falling_mps2 * falling_s * falling_s / 2.0;
         let feet_m = self.position.z.max(next.z);
         match ground.floor_at(next.x, next.y, feet_m + STEP_UP_M - FLOOR_SEARCH_ABOVE_M) {
             Some(floor) if next.z <= floor => {
                 next.z = floor;
                 None
             }
-            Some(_) => Some(rise - gravity * dt_s),
+            Some(_) => Some(rise_at_top - pull.falling_mps2 * falling_s),
             None => {
                 next.z = self.position.z;
                 None
@@ -5134,7 +5254,13 @@ mod tests {
                 z: feet_m,
                 ..origin()
             };
-            let rise = character.fly(&mut next, JUMP_SPEED_MPS, GRAVITY_MPS2, DT, &Stone);
+            let rise = character.fly(
+                &mut next,
+                JUMP_SPEED_MPS,
+                AirPull::even(GRAVITY_MPS2),
+                DT,
+                &Stone,
+            );
             (rise, next.z)
         };
         let (rise, z) = over_the_stone(0.0);
@@ -5403,6 +5529,7 @@ mod tests {
             facing: None,
             key_hold_brake_mps2: None,
             ability_keys: None,
+            hip_fire_keys: None,
             driven: Some(DrivenStep {
                 local_m: [local[0] * step_m, local[1] * step_m],
                 back: local[1] < 0.0,
@@ -5492,6 +5619,7 @@ mod tests {
             facing: None,
             key_hold_brake_mps2: None,
             ability_keys: None,
+            hip_fire_keys: None,
             driven: Some(DrivenStep {
                 local_m: [0.0, ROOT_STEP_M],
                 back: false,
@@ -5568,6 +5696,7 @@ mod tests {
             facing: None,
             key_hold_brake_mps2: None,
             ability_keys: None,
+            hip_fire_keys: None,
             driven: Some(DrivenStep {
                 local_m: [0.0, ahead_m],
                 back: false,
@@ -5670,6 +5799,67 @@ mod tests {
         }
     }
 
+    /// A turn of the move keys brings the run to the new way as on retail, small and past a right
+    /// angle ([`KEY_TURN_BLEND_S`]). Observed (retail key ledgers, 2026-12-15 scan of 1,183): key
+    /// turns from a run that followed the old keys for 4 records, the view within 25 degrees,
+    /// ending within 20 degrees of the new way: the medians of the 30 to 59 degree turns (498,
+    /// 8,091 and 259 turns) and the 8 turns of 92 to 99 degrees. The rates before (42 m/s² under a
+    /// right angle, 84 past it, chosen again each record) gave 16.6 degrees on these.
+    #[test]
+    fn a_key_turn_brings_the_run_to_the_new_way_as_on_retail() {
+        /// The move keys: forward and right.
+        type Keys = (i8, i8);
+        /// Retail's turns: the keys before and after, the angle from the run to the new key way,
+        /// and the body's way off the new key way after the first and the second record, degrees.
+        const RETAIL_TURNS: [(Keys, Keys, f32, [f32; 2]); 11] = [
+            ((1, 1), (1, 0), 37.0, [24.0, 11.0]),
+            ((1, -1), (1, 0), 45.0, [29.0, 13.0]),
+            ((1, 1), (1, 0), 51.0, [29.0, 11.0]),
+            ((1, -1), (1, 1), 99.0, [52.0, 6.0]),
+            ((1, 0), (0, -1), 92.0, [67.0, 26.0]),
+            ((1, 1), (1, -1), 93.0, [52.0, 7.0]),
+            ((0, 1), (1, 0), 92.0, [67.0, 31.0]),
+            ((0, 1), (1, 0), 93.0, [66.0, 31.0]),
+            ((1, 1), (1, -1), 98.0, [82.0, 33.0]),
+            ((1, -1), (1, 1), 92.0, [53.0, 12.0]),
+            ((1, 0), (0, 1), 97.0, [74.0, 34.0]),
+        ];
+        /// The most root mean square gap to retail's ways, degrees ([`KEY_TURN_BLEND_S`] 10.3).
+        const RETAIL_FIT_DEG: f32 = 12.0;
+        let way_angle = |yaw: f32, (forward, right): Keys| {
+            let (ahead, side) = yaw_axes(yaw);
+            let x = ahead[0] * f32::from(forward) + side[0] * f32::from(right);
+            let y = ahead[1] * f32::from(forward) + side[1] * f32::from(right);
+            x.atan2(y)
+        };
+        let keys = |(forward, right): Keys, yaw: f32| CharacterInput {
+            yaw,
+            ..input(forward, right)
+        };
+        let mut squares = 0.0;
+        for (old, new, turn_deg, retail_off_deg) in RETAIL_TURNS {
+            let mut character = Character::new(origin());
+            settle(&mut character, keys(old, 0.0));
+            let [x, y] = character.velocity();
+            let heading = x.atan2(y);
+            let key_turn = wrap_angle(way_angle(0.0, new) - way_angle(0.0, old));
+            let new_way = heading + key_turn.signum() * turn_deg.to_radians();
+            let yaw = way_angle(0.0, new) - new_way;
+            for retail_deg in retail_off_deg {
+                character.step(keys(new, yaw), &Flat, SEA);
+                let [x, y] = character.velocity();
+                let off_deg = wrap_angle(x.atan2(y) - new_way).abs().to_degrees();
+                squares += (off_deg - retail_deg).powi(2);
+            }
+        }
+        let samples = RETAIL_TURNS.len() * 2;
+        let fit_deg = (squares / samples as f32).sqrt();
+        assert!(
+            fit_deg <= RETAIL_FIT_DEG,
+            "root mean square gap to retail's ways {fit_deg:.1} degrees"
+        );
+    }
+
     /// A root-only action leaves a motion with its own rule to that rule. Sim test
     /// `the_attack_key_s_swing_moves_the_body_by_its_root_motion`: the sword's `Attack_Primary`
     /// entry is root-only, and its clip's root (2.13 m) moved the body again after the attack's
@@ -5692,6 +5882,7 @@ mod tests {
             facing: None,
             key_hold_brake_mps2: None,
             ability_keys: None,
+            hip_fire_keys: None,
             driven: Some(DrivenStep {
                 local_m: [0.0, ROOT_STEP_M],
                 back: false,
@@ -5766,6 +5957,7 @@ mod tests {
             facing: None,
             key_hold_brake_mps2: None,
             ability_keys: None,
+            hip_fire_keys: None,
             driven: Some(DrivenStep {
                 local_m: [0.0; 2],
                 back: false,
@@ -5876,6 +6068,60 @@ mod tests {
                 let speed = character.velocity()[1];
                 assert!((speed - want).abs() < CLOSE, "blocks {blocks}: {speed}");
             }
+        }
+    }
+
+    /// A ranged aim walk speeds up at its row's 12 m/s², slows from a sprint at its 35 m/s² and
+    /// stops at once, with each input device. Observed (retail client traces 2026-12-16 a, b
+    /// and d): aim walk starts 0.39, 0.81, 1.20, 1.59, 1.65 m/s (58 of 58); aims from a sprint
+    /// 5.5, 4.35, 3.15, 1.98, 1.65 m/s (7 of 7); aim walk stops from 1.65 m/s to 0.00 m/s in one
+    /// record (39 of 41).
+    #[test]
+    fn an_aim_walk_speeds_up_slows_and_stops_as_retail_with_keyboard_and_controller() {
+        const RETAIL_START_MPS: [f32; 6] = [0.0, 0.4, 0.8, 1.2, 1.6, AIM_SPEED_MPS];
+        const RETAIL_FROM_SPRINT_MPS: [f32; 5] = [SPRINT_SPEED_MPS, 4.33, 3.17, 2.0, AIM_SPEED_MPS];
+        const RETAIL_STOP_MPS: [f32; 2] = [AIM_SPEED_MPS, 0.0];
+        const CLOSE_MPS: f32 = 0.02;
+        let speeds = |character: &mut Character, keys: CharacterInput, records: usize| {
+            (0..records)
+                .map(|_| {
+                    let before = character.position();
+                    character.step(keys, &Flat, SEA);
+                    let after = character.position();
+                    (after.x - before.x).hypot(after.y - before.y) / DT
+                })
+                .collect::<Vec<f32>>()
+        };
+        let near = |got: &[f32], want: &[f32]| {
+            got.iter()
+                .zip(want)
+                .all(|(got, want)| (got - want).abs() < CLOSE_MPS)
+        };
+        let [aim_keys, aim_pad] = devices(1, 0, |intent| intent.block = true);
+        let [sprint_keys, sprint_pad] = devices(1, 0, |_| ());
+        for (aim, sprint) in [(aim_keys, sprint_keys), (aim_pad, sprint_pad)] {
+            let still_aim = CharacterInput {
+                intent: Intent {
+                    block: true,
+                    ..Intent::default()
+                },
+                ..aim
+            };
+            let mut character = Character::new(origin());
+            character.set_faces_camera(true);
+            character.step(still_aim, &Flat, SEA);
+            let start = speeds(&mut character, aim, RETAIL_START_MPS.len());
+            assert!(near(&start, &RETAIL_START_MPS), "aim start: {start:?}");
+            let stop = speeds(&mut character, still_aim, RETAIL_STOP_MPS.len());
+            assert!(near(&stop, &RETAIL_STOP_MPS), "aim stop: {stop:?}");
+            let mut character = Character::new(origin());
+            character.set_faces_camera(true);
+            settle(&mut character, sprint);
+            let slow = speeds(&mut character, aim, RETAIL_FROM_SPRINT_MPS.len());
+            assert!(
+                near(&slow, &RETAIL_FROM_SPRINT_MPS),
+                "aim from a sprint: {slow:?}"
+            );
         }
     }
 
@@ -6024,6 +6270,76 @@ mod tests {
         }
     }
 
+    /// The heights of a body from its jump press `jump` to its landing, one a record.
+    fn jump_heights(character: &mut Character, jump: CharacterInput) -> Vec<f32> {
+        let mut heights = vec![character.position().z];
+        for _ in 0..SETTLE {
+            character.step(jump, &Flat, SEA);
+            heights.push(character.position().z);
+            if character.is_grounded() && heights.len() > 2 {
+                return heights;
+            }
+        }
+        panic!("the jump lands");
+    }
+
+    /// The pulls down on a body in the air from its top to the record before its landing, m/s²:
+    /// one for each three heights in a row.
+    fn pulls_after_top(heights: &[f32]) -> Vec<f32> {
+        let top = heights
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(at, _)| at)
+            .expect("heights");
+        heights[top + 1..heights.len() - 1]
+            .windows(3)
+            .map(|three| (2.0 * three[1] - three[0] - three[2]) / (DT * DT))
+            .collect()
+    }
+
+    /// A moving jump rises with the jump's pull and falls from its top as from an edge
+    /// ([`FALL_GRAVITY_MPS2`]); a standing jump keeps the jump's pull ([`GRAVITY_MPS2`]) to its
+    /// landing. Observed: the retail moving jumps of the own ledgers fell from their top at a
+    /// median 9.71 m/s²; live 2026-12-18 02:30 UTC (records 3853 and 4076), the server kept the
+    /// rise's pull, landed a record early and took the client over into its landing roll in the
+    /// air.
+    #[test]
+    fn a_moving_jump_falls_from_its_top_as_from_an_edge_with_keyboard_and_controller() {
+        const RUN_RECORDS: usize = 30;
+        /// The pull's room for the float steps of the heights, m/s².
+        const PULL_ROOM_MPS2: f32 = 0.05;
+        for (run_keys, jump_keys) in devices(1, 0, |_| ())
+            .into_iter()
+            .zip(devices(1, 0, |keys| keys.jump = true))
+        {
+            let mut character = Character::new(origin());
+            for _ in 0..RUN_RECORDS {
+                character.step(run_keys, &Flat, SEA);
+            }
+            let pulls = pulls_after_top(&jump_heights(&mut character, jump_keys));
+            assert!(!pulls.is_empty());
+            for pull in pulls {
+                assert!(
+                    (pull - FALL_GRAVITY_MPS2).abs() < PULL_ROOM_MPS2,
+                    "moving: {pull}"
+                );
+            }
+        }
+        // A game pad at rest sends no stick ([`Intent::with_stick`]): its standing jump is the
+        // keyboard's record.
+        let standing_jump = keyed(0, 0, |intent| intent.jump = true);
+        let mut character = Character::new(origin());
+        let pulls = pulls_after_top(&jump_heights(&mut character, standing_jump));
+        assert!(!pulls.is_empty());
+        for pull in pulls {
+            assert!(
+                (pull - GRAVITY_MPS2).abs() < PULL_ROOM_MPS2,
+                "standing: {pull}"
+            );
+        }
+    }
+
     /// The peak height, the speed on the ground plane in the air and the height of a second
     /// plain jump of a body that ran `run` and pressed `jump` holding the jump pad scale `pad`;
     /// the pad's effect goes at once after the press (the body left the pad's area).
@@ -6123,6 +6439,48 @@ mod tests {
             } else {
                 LEDGE_FOOT_M
             })
+        }
+    }
+
+    /// A moving jump whose wind-up runs over an edge stays the jump to its landing: it lifts off
+    /// at the wind-up's end from the height it started at. Observed (the retail client traces,
+    /// own jumps): 0 of 39 jumps went to a fall before they landed, 9 of them over drops of 1.2
+    /// to 5.4 m; live 2026-12-17 records 6361 to 6371: ours turned a jump off a porch edge into
+    /// a fall.
+    #[test]
+    fn a_jump_whose_wind_up_runs_over_an_edge_stays_the_jump_with_keyboard_and_controller() {
+        const RUN_RECORDS: usize = 30;
+        /// The edge is less than one wind-up record ahead of the body at the press.
+        const EDGE_AHEAD_M: f32 = 0.05;
+        for (run, jump) in devices(1, 0, |_| ())
+            .into_iter()
+            .zip(devices(1, 0, |keys| keys.jump = true))
+        {
+            let mut character = Character::new(origin());
+            for _ in 0..RUN_RECORDS {
+                character.step(run, &Flat, SEA);
+            }
+            let at = character.position();
+            let ledge = Ledge {
+                edge_m: at.x.hypot(at.y) + EDGE_AHEAD_M,
+            };
+            for record in 0..MOVING_JUMP_WIND_UP {
+                character.step(jump, &ledge, SEA);
+                assert!(character.is_jumping(), "wind-up record {record}");
+                assert!(
+                    character.position().z.abs() < CLOSE,
+                    "wind-up record {record}"
+                );
+            }
+            character.step(jump, &ledge, SEA);
+            assert!(character.position().z > 0.0, "it lifts off");
+            for _ in 0..SETTLE {
+                if character.position().z <= LEDGE_FOOT_M + CLOSE {
+                    break;
+                }
+                assert!(character.is_jumping(), "it stays the jump");
+                character.step(jump, &ledge, SEA);
+            }
         }
     }
 
@@ -9227,7 +9585,7 @@ mod tests {
     }
 
     #[test]
-    fn the_base_layers_idle_stands_a_stopping_body_with_keyboard_and_controller() {
+    fn the_base_layers_idle_stands_the_body_keys_held_or_not_with_keyboard_and_controller() {
         // Live play `test-20261208c` records 4712..4716: a drawn sprint released at 4713 slid
         // in `Nav_Stop`, the aim key cut it to `Idle` at 4716 and the client stood from there.
         let moving = |pad: bool| {
@@ -9261,7 +9619,15 @@ mod tests {
                     && character.is_resting(),
                 "pad {pad}: the base layer's Idle with no key stands the body at once"
             );
-            // A movement key in a record that still plays Idle moves the body.
+            // A movement key in a record that still plays Idle (the runner refused the move)
+            // moves nothing; the runner's move action moves the body.
+            character.step(moving(pad), &Flat, SEA);
+            character.step(moving(pad), &Flat, SEA);
+            assert!(
+                idle.horizontal_distance(character.position()) < CLOSE && character.is_resting(),
+                "pad {pad}: a key held in Idle moves nothing"
+            );
+            character.set_base_idle(false);
             character.step(moving(pad), &Flat, SEA);
             character.step(moving(pad), &Flat, SEA);
             assert!(
@@ -9315,14 +9681,16 @@ mod tests {
     fn drawn_five_tick_stop_side_reversal_enters_sprint_180_after_one_strafe_tick() {
         // Live 2026-12-06 (`live-20261206a` c=7501..7519, c=7547..7566): drawn side strafe
         // reversed after 5..6 stop ticks (past `Nav_Stop` 100 ms `CanTransition`) plays one
-        // `Strafe` tick (`v ~ 1.8 m/s`) then enters `Sprint_*_180` (`7.10 -> 6.50 m/s`),
-        // matching `SlayerTrack`'s `TURN_180_STOP_MAX_RECORDS = 6`.
+        // `Strafe` tick (`v ~ 1.8 m/s`) then enters `Sprint_*_180` (`7.10 -> 6.50 m/s`) in the
+        // record the runner starts it ([`Character::set_sprint_180_turns`]).
+        const STRAFE_RECORDS: usize = 1;
         let mut character = side_sprinter();
         character.set_faces_camera(true);
         run(&mut character, 20, 0, -1);
         run(&mut character, 5, 0, 0);
         let mut vx = Vec::new();
-        for _ in 0..4 {
+        for record in 0..4 {
+            character.set_sprint_180_turns(record >= STRAFE_RECORDS);
             let p0 = character.position();
             character.step(input(0, 1), &Flat, SEA);
             vx.push((character.position().x - p0.x) / DT);
@@ -9493,14 +9861,15 @@ mod tests {
     }
 
     #[test]
-    fn a_sheathed_side_sprint_reversed_after_a_short_stop_slides_from_the_record_after_its_key() {
-        // Live 2026-12-11 sim-3 with the client trace (sheathed, keys): the runner starts
-        // `Sprint_*_180` in the record of the new side's key, and the client's body takes the
-        // clip's first slide record in the next one, after 1 stop record (62898/62899,
-        // 31854/31855), 2 (62851/62852, 62993/62994), 3 (31876/31877) and 5 (59145/59146). The
-        // old wait (`4 - stop records`) slid 1 or 2 records late: gaps up to 1.08 m.
+    fn a_side_sprint_reversed_after_a_short_stop_brakes_until_the_runner_plays_its_180() {
+        // A side reversal after a brief stop brakes, and takes the turn clip's first slide
+        // record in the record the runner plays the side sprint 180 in
+        // ([`Character::set_sprint_180_turns`]), sheathed and drawn. Retail run
+        // `rapid-movement-and-weapons` (2026-12-16): the slide speed comes in the 180's first
+        // record, 2 to 4 records after the new side's key.
         const SPRINT_RECORDS: usize = 20;
         const MAX_STOP_RECORDS: usize = 5;
+        const BRAKE_RECORDS: usize = 3;
         const SLIDE_TOLERANCE_MPS: f32 = 0.25;
         let first_slide_mps = -turn_clip_root()
             .speed_at(0)
@@ -9510,31 +9879,38 @@ mod tests {
             intent: Intent::default().with_stick((right != 0).then_some([f32::from(right), 0.0])),
             ..input(0, 0)
         };
-        for (device, way) in [("keys", keys as fn(i8) -> CharacterInput), ("pad", pad)] {
+        let cases = [("keys", keys as fn(i8) -> CharacterInput), ("pad", pad)]
+            .into_iter()
+            .flat_map(|device| [false, true].map(move |drawn| (device, drawn)));
+        for ((device, way), drawn) in cases {
             for stop_records in 1..=MAX_STOP_RECORDS {
                 let mut character = side_sprinter();
-                character.set_faces_camera(false);
+                character.set_faces_camera(drawn);
                 for _ in 0..SPRINT_RECORDS {
                     character.step(way(1), &Flat, SEA);
                 }
                 for _ in 0..stop_records {
                     character.step(way(0), &Flat, SEA);
                 }
-                let at_key = character.position();
+                for record in 0..BRAKE_RECORDS {
+                    let before = character.position();
+                    character.step(way(-1), &Flat, SEA);
+                    let brake_mps = (character.position().x - before.x) / DT;
+                    assert!(
+                        brake_mps < first_slide_mps - SLIDE_TOLERANCE_MPS,
+                        "{device}, drawn {drawn}, {stop_records} stop records: record {record} \
+                         with no 180 still brakes, got {brake_mps:.2} m/s"
+                    );
+                }
+                character.set_sprint_180_turns(true);
+                let before = character.position();
                 character.step(way(-1), &Flat, SEA);
-                let after_key = character.position();
-                character.step(way(-1), &Flat, SEA);
-                let key_mps = (after_key.x - at_key.x) / DT;
-                let slide_mps = (character.position().x - after_key.x) / DT;
-                assert!(
-                    key_mps < first_slide_mps - SLIDE_TOLERANCE_MPS,
-                    "{device}, {stop_records} stop records: the key's record still brakes, got \
-                     {key_mps:.2} m/s"
-                );
+                let slide_mps = (character.position().x - before.x) / DT;
                 assert!(
                     (slide_mps - first_slide_mps).abs() < SLIDE_TOLERANCE_MPS,
-                    "{device}, {stop_records} stop records: the next record takes the slide's \
-                     {first_slide_mps:.2} m/s along the old way, got {slide_mps:.2}"
+                    "{device}, drawn {drawn}, {stop_records} stop records: the 180's record \
+                     takes the slide's {first_slide_mps:.2} m/s along the old way, got \
+                     {slide_mps:.2}"
                 );
             }
         }
@@ -9671,18 +10047,13 @@ mod tests {
     /// The ground of the Amrine expedition, `nw_dungeon_windsward_00`, as its players walk it.
     #[cfg(feature = "local-data")]
     fn amrine() -> (crate::LevelGround<std::sync::Arc<nw_world::WorldFile>>, f32) {
-        crate::player_level_ground(
-            &nw_content::layout::repo_layout(),
-            "nw_dungeon_windsward_00",
-        )
-        .expect("the Amrine level")
+        crate::test_support::installed_player_ground("nw_dungeon_windsward_00")
     }
 
     /// The ground of the open world, `newworld_vitaeeterna`, as its players walk it.
     #[cfg(feature = "local-data")]
     fn open_world() -> (crate::LevelGround<std::sync::Arc<nw_world::WorldFile>>, f32) {
-        crate::player_level_ground(&nw_content::layout::repo_layout(), "newworld_vitaeeterna")
-            .expect("the open world level")
+        crate::test_support::installed_player_ground("newworld_vitaeeterna")
     }
 
     /// How far a body set down on the floor of `ground` at `x` `y` (searched from `z`) walks in

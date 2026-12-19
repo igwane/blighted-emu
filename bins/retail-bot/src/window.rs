@@ -13,9 +13,11 @@
 //!
 //! [`candidates`] splits a connection's 1589 inputs into runs (a gap over [`RUN_GAP_MS`] or a
 //! level load ends a run) and checks each run as a window. A run refused at a message after its
-//! first input also gives its clean head: the run up to the last input before that message. A
-//! run that does not start settled ([`SETTLED_MS`]) also gives its settled tail: the run from
-//! its first input with a settled start.
+//! first input also gives its clean head: the run up to the last input before that message; the
+//! inputs after that message are checked again as a run of their own, so a long session gives
+//! each clean part between its refused messages. A run that does not start settled
+//! ([`SETTLED_MS`]) also gives its settled tail: the run from its first input with a settled
+//! start.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -42,7 +44,7 @@ pub const SETTLED_MS: u64 = 2_000;
 /// Digits after the point of a distance.
 const METRE_DIGITS: usize = 1;
 /// What a line writes for a value it does not have.
-const NONE: &str = "-";
+pub(crate) const NONE: &str = "-";
 
 /// Why one message of a window refuses it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,8 +55,6 @@ pub enum MessageReject {
     Interaction,
     /// A 1589 record with a `row_3_id`.
     RowThreeId,
-    /// A 1589 record with a non-empty element row 7, 8 or 9.
-    ElementRows,
     /// A client type outside the allow table.
     OutsideAllowTable(u64),
     /// A level load: a 1635 from the server or a 5181 from the client.
@@ -88,7 +88,6 @@ impl std::fmt::Display for Reject {
             MessageReject::Unread(why) => write!(out, "does not read: {why}"),
             MessageReject::Interaction => write!(out, "1589 interaction (Bit8 body)"),
             MessageReject::RowThreeId => write!(out, "1589 row 3 id"),
-            MessageReject::ElementRows => write!(out, "1589 element rows 7 to 9"),
             MessageReject::OutsideAllowTable(type_index) => {
                 write!(out, "client type {type_index} outside the allow table")
             }
@@ -237,17 +236,96 @@ impl WindowPlan {
     }
 }
 
-/// Why a 1589 record refuses its window, if it does.
+/// The recorded 1589 the setup sends before a window that starts at `from_ms` (Unix ms), so
+/// that our character holds the weapon retail holds at the start: retail's weapon option
+/// `weapon` (counted from 0, the weapon keys' order) drawn by the last press of its key before
+/// the window, else by the first after it (the key picks the option whatever the time), else
+/// the last press of the sheathe key before the window (it draws the active option). None when
+/// retail's weapon is `sheathed` at the start: the setup leaves ours sheathed. The precheck
+/// shows when the start still differs.
+pub fn lead_in(
+    messages: &[RawMessage],
+    from_ms: u64,
+    weapon: Option<u32>,
+    sheathed: bool,
+) -> Option<PlannedSend> {
+    if sheathed {
+        return None;
+    }
+    let weapon_key =
+        |record: &InputRecord| weapon.is_some() && record.weapon_key_pressed() == weapon;
+    let before = |message: &&RawMessage| message.time_ms < from_ms;
+    let after = |message: &&RawMessage| message.time_ms >= from_ms;
+    first_input(messages.iter().rev().filter(before), weapon_key)
+        .or_else(|| first_input(messages.iter().filter(after), weapon_key))
+        .or_else(|| {
+            first_input(
+                messages.iter().rev().filter(before),
+                InputRecord::sheathe_pressed,
+            )
+        })
+}
+
+/// Retail's recorded 1589s of the `span_ms` before `from_ms` that a window could hold
+/// ([`record_reject`]), each at its offset from `from_ms - span_ms`.
+pub fn settle_inputs(messages: &[RawMessage], from_ms: u64, span_ms: u64) -> Vec<PlannedSend> {
+    let start_ms = from_ms.saturating_sub(span_ms);
+    messages
+        .iter()
+        .filter(|message| (start_ms..from_ms).contains(&message.time_ms))
+        .filter_map(|message| input_send(message, message.time_ms - start_ms, |_| true))
+        .collect()
+}
+
+/// The first 1589 of `messages` (in the order given) with a record that `presses` matches, as a
+/// send at the window's zero ([`input_send`]).
+fn first_input<'a>(
+    messages: impl Iterator<Item = &'a RawMessage>,
+    presses: impl Fn(&InputRecord) -> bool,
+) -> Option<PlannedSend> {
+    messages
+        .into_iter()
+        .find_map(|message| input_send(message, 0, &presses))
+}
+
+/// `message` as a send at `offset_ms` when it is a client 1589 that a window could hold
+/// ([`record_reject`]) with a record that `presses` matches.
+fn input_send(
+    message: &RawMessage,
+    offset_ms: u64,
+    presses: impl Fn(&InputRecord) -> bool,
+) -> Option<PlannedSend> {
+    if message.direction != CLIENT_TO_SERVER {
+        return None;
+    }
+    let (type_index, body) = client_message(&message.payload).ok()?;
+    if type_index != RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX {
+        return None;
+    }
+    let input = ClientInputMsg::decode(&body).ok()?;
+    let clean = !input
+        .records
+        .iter()
+        .any(|record| record_reject(record).is_some());
+    (clean && input.records.iter().any(presses)).then(|| PlannedSend {
+        offset_ms,
+        record: message.record,
+        type_index,
+        channel: message.channel,
+        reliable: message.reliable,
+        payload: message.payload.clone(),
+        kind: SendKind::Recorded,
+    })
+}
+
+/// Why a 1589 record refuses its window, if it does. Element rows 7 to 9 come with each bow,
+/// musket and blunderbuss shot (retail run `rapid-movement-and-weapons`: one record per hip
+/// shot); our server reads them and does nothing with them, so the bot sends them as recorded.
 fn record_reject(record: &InputRecord) -> Option<MessageReject> {
     if matches!(record.bit_8, Some(Bit8::Body(_))) {
         Some(MessageReject::Interaction)
     } else if record.row_3_id.is_some() {
         Some(MessageReject::RowThreeId)
-    } else if !(record.elements_104.is_empty()
-        && record.elements_192.is_empty()
-        && record.elements_96.is_empty())
-    {
-        Some(MessageReject::ElementRows)
     } else {
         None
     }
@@ -335,19 +413,31 @@ pub fn candidates(
         settled: settled_at(&changes, window.from_ms),
     };
     let mut out = Vec::new();
-    for run in input_runs(messages) {
+    let mut runs = input_runs(messages);
+    runs.reverse();
+    while let Some(run) = runs.pop() {
         let whole = candidate(Window {
             from_ms: run[0],
             to_ms: run[run.len() - 1],
         });
-        let head_end = match &whole.check {
-            Err(Reject::Message { time_ms, .. }) => run
-                .iter()
-                .rev()
-                .find(|input_ms| *input_ms < time_ms)
-                .copied(),
+        let refused_ms = match &whole.check {
+            Err(Reject::Message { time_ms, .. }) => Some(*time_ms),
             _ => None,
         };
+        let head_end = refused_ms.and_then(|refused_ms| {
+            run.iter()
+                .rev()
+                .find(|input_ms| **input_ms < refused_ms)
+                .copied()
+        });
+        let rest: Vec<u64> = refused_ms
+            .map(|refused_ms| {
+                run.iter()
+                    .copied()
+                    .filter(|input_ms| *input_ms > refused_ms)
+                    .collect()
+            })
+            .unwrap_or_default();
         let settled_from = (!whole.settled)
             .then(|| {
                 run.iter()
@@ -367,6 +457,9 @@ pub fn candidates(
                 from_ms,
                 to_ms: run[run.len() - 1],
             }));
+        }
+        if !rest.is_empty() {
+            runs.push(rest);
         }
     }
     out
@@ -480,6 +573,7 @@ mod tests {
     use nw_capture::{connection_messages, connections};
     use nw_messages::client_options::ACK_PHASING_TYPE_INDEX;
     use nw_messages::facet::component;
+    use nw_messages::{ClientControls, ClientKey, InputDevice};
     use nw_reflect::PING_MSG_TYPE_INDEX;
 
     use super::*;
@@ -587,7 +681,7 @@ mod tests {
     }
 
     #[test]
-    fn a_window_with_a_type_outside_the_table_gives_its_clean_head() {
+    fn a_window_with_a_type_outside_the_table_gives_its_clean_head_and_the_rest() {
         let mut ledger = TestLedger::default();
         ledger
             .server(&[first_state()])
@@ -597,7 +691,11 @@ mod tests {
             .client(&SESSION, &[input_envelope(ENTITY)]);
         let (id, messages, states) = read(&ledger);
         let found = candidates(id, &messages, &states);
-        assert_eq!(found.len(), 2, "the run and its head");
+        assert_eq!(
+            found.len(),
+            3,
+            "the run, its head and the rest after the refused type"
+        );
         assert!(matches!(
             found[0].check,
             Err(Reject::Message {
@@ -608,6 +706,9 @@ mod tests {
         let head = found[1].check.as_ref().expect("a clean head");
         assert_eq!(head.inputs(), 2);
         assert!(!found[1].login_in_ledger, "no own entry in this ledger");
+        let rest = found[2].check.as_ref().expect("a clean rest");
+        assert_eq!(rest.inputs(), 1);
+        assert!(found[2].window.from_ms > found[1].window.to_ms);
     }
 
     #[test]
@@ -648,6 +749,96 @@ mod tests {
         assert_eq!(found.len(), 1, "no head");
     }
 
+    /// A 1589 envelope of [`ENTITY`] whose one record presses `keys` from rest.
+    fn pressing(keys: &[ClientKey]) -> Vec<u8> {
+        let rest = ClientControls::new(InputDevice::Keys);
+        let mut input = ClientInputMsg::decode(&input_body(ENTITY)).expect("input");
+        input.records[0].slots = rest.clone().with_keys(keys).slots_after(&rest);
+        envelope(
+            RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
+            input.encode().expect("input"),
+        )
+    }
+
+    /// A ledger of a key press each [`STEP_MS`]: rest, `Weapon2`, `Sheathe`, `Weapon1`, rest.
+    fn presses() -> (Vec<RawMessage>, Vec<u32>) {
+        let mut ledger = TestLedger::default();
+        ledger.server(&[add_entry_envelope(ENTITY), first_state()]);
+        for keys in [
+            &[][..],
+            &[ClientKey::Weapon2],
+            &[ClientKey::Sheathe],
+            &[ClientKey::Weapon1],
+            &[],
+        ] {
+            ledger.client(&SESSION, &[pressing(keys)]);
+        }
+        let (_, messages, _) = read(&ledger);
+        let records = messages
+            .iter()
+            .filter(|message| message.direction == CLIENT_TO_SERVER)
+            .map(|message| message.record)
+            .collect();
+        (messages, records)
+    }
+
+    fn client_time(messages: &[RawMessage], at: usize) -> u64 {
+        messages
+            .iter()
+            .filter(|message| message.direction == CLIENT_TO_SERVER)
+            .nth(at)
+            .expect("a client record")
+            .time_ms
+    }
+
+    #[test]
+    fn the_lead_in_presses_the_active_weapons_key_else_the_sheathe_key() {
+        let (messages, records) = presses();
+        let after_weapon2 = client_time(&messages, 2);
+        let record_of =
+            |weapon| lead_in(&messages, after_weapon2, weapon, false).map(|send| send.record);
+        assert_eq!(
+            record_of(Some(1)),
+            Some(records[1]),
+            "the last press before"
+        );
+        assert_eq!(
+            record_of(Some(0)),
+            Some(records[3]),
+            "the first press after, when none is before"
+        );
+        assert_eq!(
+            record_of(Some(2)),
+            None,
+            "no press of the third key and no sheathe press before"
+        );
+        let at_end = client_time(&messages, 4);
+        assert_eq!(
+            lead_in(&messages, at_end, None, false).map(|send| send.record),
+            Some(records[2]),
+            "with no active weapon, the last sheathe press before"
+        );
+        let send = lead_in(&messages, at_end, Some(1), false).expect("a press");
+        assert_eq!((send.offset_ms, send.kind), (0, SendKind::Recorded));
+        assert_eq!(
+            lead_in(&messages, at_end, Some(1), true).map(|send| send.record),
+            None,
+            "a sheathed start: no press"
+        );
+    }
+
+    #[test]
+    fn the_settle_plays_the_inputs_before_the_window_at_their_offsets() {
+        let (messages, records) = presses();
+        let from_ms = client_time(&messages, 4);
+        let sends = settle_inputs(&messages, from_ms, 2 * STEP_MS);
+        let got: Vec<(u32, u64)> = sends
+            .iter()
+            .map(|send| (send.record, send.offset_ms))
+            .collect();
+        assert_eq!(got, [(records[2], 0), (records[3], STEP_MS)]);
+    }
+
     #[test]
     fn an_input_with_an_interaction_refuses_the_window() {
         let mut record = InputRecord::default();
@@ -656,11 +847,17 @@ mod tests {
         assert_eq!(record_reject(&record), None, "an empty Bit8 names nothing");
         record.bit_8 = Some(Bit8::Body(vec![1]));
         assert_eq!(record_reject(&record), Some(MessageReject::Interaction));
+    }
+
+    #[test]
+    fn an_input_with_a_shot_s_element_rows_is_played() {
         let rows = InputRecord {
+            elements_104: vec![0],
+            elements_192: vec![0],
             elements_96: vec![0],
             ..InputRecord::default()
         };
-        assert_eq!(record_reject(&rows), Some(MessageReject::ElementRows));
+        assert_eq!(record_reject(&rows), None);
     }
 
     #[test]

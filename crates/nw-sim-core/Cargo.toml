@@ -19,7 +19,7 @@ tracing.workspace = true
 
 [features]
 # `test_support`: grounds for other crates' tests.
-test-util = []
+test-util = ["nw-content/test-util"]
 # Tests that read the installed content tables of local-data/content.
 local-data = []
 

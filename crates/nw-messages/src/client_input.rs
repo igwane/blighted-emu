@@ -225,7 +225,7 @@ impl InputSlots {
 
     /// Turns on input number `number` ([`InputRecord::input_on`]); a number past the slots stays
     /// off.
-    pub(crate) fn set_input(&mut self, number: u32) {
+    pub fn set_input(&mut self, number: u32) {
         let value = (number / INPUT_BITS_PER_VALUE) as usize;
         if let Some(slot) = self.values.get_mut(value) {
             *slot |= 1 << (number % INPUT_BITS_PER_VALUE);
@@ -233,7 +233,7 @@ impl InputSlots {
     }
 
     /// Turns off input number `number` ([`InputRecord::input_on`]).
-    pub(crate) fn clear_input(&mut self, number: u32) {
+    pub fn clear_input(&mut self, number: u32) {
         let value = (number / INPUT_BITS_PER_VALUE) as usize;
         if let Some(slot) = self.values.get_mut(value) {
             *slot &= !(1 << (number % INPUT_BITS_PER_VALUE));
@@ -865,11 +865,6 @@ impl CopyRule {
     }
 }
 
-/// The slot value and its bit that are set while the player holds block. Live capture of the
-/// tutorial (2026-09-12): set in the inputs of 25 periods; the server sent `isBlockActive` 1 in
-/// them, and all 10 melee hits that retail reported blocked (2218 with 1) fell in them.
-const BLOCK_SLOT_VALUE: usize = 1;
-const BLOCK_SLOT_BIT: u32 = 62;
 /// The slot value and its bit that are set while the player holds the dodge key. Live capture of
 /// the tutorial: each press that started a roll cost the dodge stamina (45 on land, 50 in the
 /// water) 33 ms later (xp-potion-exit note, section 5).
@@ -996,9 +991,16 @@ impl InputRecord {
             .is_some_and(|slots| slots >> bit & 1 == 1)
     }
 
-    /// Whether the player holds block in this record.
-    pub fn blocking(&self) -> bool {
-        self.slot_bit(BLOCK_SLOT_VALUE, BLOCK_SLOT_BIT)
+    /// Whether the player holds the block key in this record: its `block_depressed`
+    /// ([`crate::client_keys::BLOCK_HELD_INPUT`]), never the aim key's `aim_draw`.
+    pub fn block_held(&self) -> bool {
+        self.input_on(crate::client_keys::BLOCK_HELD_INPUT)
+    }
+
+    /// Whether the player holds the aim key in this record: its `aim_draw`
+    /// ([`crate::client_keys::AIM_HELD_INPUT`]), the draw of a weapon that aims.
+    pub fn aim_held(&self) -> bool {
+        self.input_on(crate::client_keys::AIM_HELD_INPUT)
     }
 
     /// Whether the player holds the dodge key in this record.
@@ -1503,7 +1505,8 @@ impl ClientInputMsg {
     }
 
     /// The newest position: that of the first record that has one. The client sends the newest
-    /// record first (see [`Self::blocking`]); the later records repeat older inputs.
+    /// record first (the counter after the mask falls by one per record in the live capture);
+    /// the later records repeat older inputs.
     pub fn newest_position(&self) -> Option<InputPosition> {
         self.records.iter().find_map(|record| record.bit_7)
     }
@@ -1519,13 +1522,6 @@ impl ClientInputMsg {
         self.records
             .iter()
             .find_map(|record| Some((record.bit_7?, record.bit_6, record.u16_after_mask)))
-    }
-
-    /// Whether the player holds block now: the state of the newest record. The client sends the
-    /// newest record first (the counter after the mask falls by one per record in the live
-    /// capture). `None` for an input without records.
-    pub fn blocking(&self) -> Option<bool> {
-        self.records.first().map(InputRecord::blocking)
     }
 
     /// The interaction of the first record that carries one.
@@ -2083,7 +2079,7 @@ mod tests {
         let checks: [(ClientKey, ReadsKey); 5] = [
             (ClientKey::Jump, |record| record.move_keys().jump),
             (ClientKey::Attack, InputRecord::attack_pressed),
-            (ClientKey::Block, InputRecord::blocking),
+            (ClientKey::Block, InputRecord::block_held),
             (ClientKey::SummonMount, InputRecord::summon_mount_pressed),
             (ClientKey::Fishing, InputRecord::fishing_toggle_pressed),
         ];
@@ -2578,7 +2574,7 @@ mod tests {
     }
 
     #[test]
-    fn the_newest_record_says_whether_the_player_blocks() {
+    fn a_record_holds_block_and_aim_as_two_inputs() {
         // Retail slot values of a record while the player held block (live capture, 93347 ms).
         const BLOCKING: [u64; 10] = [
             8_796_093_022_208,
@@ -2601,14 +2597,19 @@ mod tests {
             ..InputRecord::default()
         };
         let open = full_record();
-        assert!(blocking.blocking());
-        assert!(!open.blocking());
-        assert_eq!(
-            message(vec![blocking.clone(), open.clone()]).blocking(),
-            Some(true)
-        );
-        assert_eq!(message(vec![open, blocking]).blocking(), Some(false));
-        assert_eq!(message(Vec::new()).blocking(), None);
+        assert!(blocking.block_held() && blocking.aim_held());
+        assert!(!open.block_held() && !open.aim_held());
+        // Block and aim rebound to two keys: each key holds its own input alone.
+        let mut block_key = blocking.clone();
+        block_key
+            .slots
+            .clear_input(crate::client_keys::AIM_HELD_INPUT);
+        assert!(block_key.block_held() && !block_key.aim_held());
+        let mut aim_key = blocking;
+        aim_key
+            .slots
+            .clear_input(crate::client_keys::BLOCK_HELD_INPUT);
+        assert!(aim_key.aim_held() && !aim_key.block_held());
         // Retail dodge press (slot value 1 bit 3) and the key 3 press of the retail potion (bit
         // 23, `dialogueOption3`, set with `Use_Quickslot_1`), which is no quick slot key.
         let press = |value: u64| InputRecord {
@@ -2640,7 +2641,10 @@ mod tests {
             let record = InputRecord::frame(1, INPUT_FRAME_S, [0.0; 2], at, &controls, &controls);
             let input = ClientInputMsg::history(vec![record]);
             let read = ClientInputMsg::decode(&input.encode().expect("encode")).expect("decode");
-            assert_eq!(read.blocking(), Some(blocking));
+            assert_eq!(
+                read.records.first().map(InputRecord::block_held),
+                Some(blocking)
+            );
             assert_eq!(read.newest_position(), Some(at));
         }
     }

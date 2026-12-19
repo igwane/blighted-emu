@@ -319,6 +319,15 @@ impl PlayerSlayer {
         best.map(|(number, _)| number)
     }
 
+    /// Whether sequence `number` is its fragment's entry with no tags (such as the plain `Aim`,
+    /// 386), the one that any tag state holds.
+    #[must_use]
+    pub fn is_tagless(&self, number: u32) -> bool {
+        self.known
+            .get(number as usize)
+            .is_some_and(|known| known.tags.is_empty())
+    }
+
     /// The tags, as written, of the entry that the sequence the client plays for `fragment` in
     /// the tag state `tags` ([`PlayerSlayer::sequence_for`]) builds on, when that is another
     /// entry of the fragment whose tags the sequence's own entry does not hold; `None`

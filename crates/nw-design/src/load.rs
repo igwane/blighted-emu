@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use nw_content::layout::slash_path;
 use sha2::{Digest, Sha256};
 
 use crate::error::{DesignError, Problem};
@@ -99,7 +100,9 @@ fn collect_paths(
                 continue;
             }
         };
-        let path = relative.join(entry.file_name());
+        // Design paths are `/`-separated (this function's doc says so); `Path::join` uses the
+        // platform separator.
+        let path = PathBuf::from(slash_path(&relative.join(entry.file_name())));
         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             collect_paths(dir, &path, out, errors);
         } else if path

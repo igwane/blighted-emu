@@ -155,7 +155,9 @@ mod tests {
     use super::*;
 
     const WORKERS: usize = 4;
+    #[cfg(unix)]
     const BUFFER_BYTES: usize = 1 << 20;
+    #[cfg(unix)]
     const LOOPBACK: &str = "127.0.0.1:0";
 
     #[test]
@@ -217,6 +219,8 @@ mod tests {
         count.remove(address);
     }
 
+    /// Several workers share one port through SO_REUSEPORT, a Unix-only socket option.
+    #[cfg(unix)]
     #[tokio::test]
     async fn workers_share_one_port() {
         let address = LOOPBACK.parse().expect("address");

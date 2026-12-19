@@ -225,6 +225,7 @@ impl Merged<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
 
@@ -291,6 +292,9 @@ mod tests {
     }
 
     /// True when `path` and `other` are the same file (one is a hard link to the other).
+    /// Hard links can only be detected on Unix — there is no stable way to read an NTFS
+    /// file index — so this is Unix-only and the hard-link tests are gated to match.
+    #[cfg(unix)]
     fn same_file(path: &Path, other: &Path) -> bool {
         let (left, right) = (
             std::fs::metadata(path).unwrap(),
@@ -303,6 +307,7 @@ mod tests {
         run_design(paths, mode, MADE_BY_UNKNOWN).unwrap()
     }
 
+    #[cfg(unix)]
     #[test]
     fn write_mode_writes_the_merged_files() {
         let folders = folders();
@@ -331,6 +336,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn no_design_files_link_the_retail_files() {
         let folders = folders();
@@ -425,6 +431,7 @@ mod tests {
         assert!(paths.layout.read_manifest().unwrap().is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_second_merge_leaves_no_temporary_file_keeps_the_links_and_the_times() {
         let folders = folders();

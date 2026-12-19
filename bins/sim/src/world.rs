@@ -231,7 +231,7 @@ use members::{
     StateNumber, bundles, card_of, log_mob_group, log_mob_health, log_player_card,
     log_player_state, mob_group, own_group, own_state_counter, remote_group,
 };
-pub use members::{OWN_STATE_LEAD_FREE, OWN_STATE_LEAD_RETAIL, set_own_state_lead};
+pub use members::{OWN_STATE_LEAD_FREE, OWN_STATE_LEAD_RETAIL};
 use mob_timeline::{Animations, MobPose, MobTimelines, TreeEntry, TreePose, animations_of};
 use quest_tracker::{JournalRecord, QuestTracker, instance_of};
 pub use quest_walk::QuestGuide;
@@ -379,6 +379,15 @@ const BLOCK_ACTIONS: [&str; 2] = ["Block_UpperBody", "Block_Continue_UpperBody"]
 /// retail capture has an unstuck cancel. The grid's `Traversal` to `Nav` rule waits for a
 /// `CanTransition` marker, which the kneel's fragment lacks.
 const KNEEL_ACTION: &str = "Unstuck_Teleport";
+/// The player actions that jump the body on the jump key (build 25810808): the plain jumps of
+/// `playeractions_traversal.actionlist` and the horse's of `playeractions_mount.actionlist`
+/// (`mount_jump`). The body jumps only while one of them runs: their gates (`IfCanNav`,
+/// `IfCanDodge`, `JumpDelayTimer`, the grid) hold the press. Live 2026-12-18 02:29:19 UTC
+/// (patched client trace, records 1331 to 1358): a jump pressed in an exhausted sprint up some
+/// steps started no `Jump` in the client or in ours, ours lifted the body by the key alone, rose
+/// up to 0.46 m over the client's place, started its fall a record early and landed two records
+/// after the client.
+const JUMP_ACTIONS: [&str; 4] = ["Jump", "Jump_Diagonal", "Standing_Jump", "MountJump"];
 /// The player action that plays `Idle` on the base layer (`playeractions_*.actionlist`). Live
 /// replay `test-20261208c`: it ran in 2,928 of the 2,929 records whose base layer played `Idle`
 /// and in none of the others.
@@ -519,7 +528,7 @@ const OWN_CARD_RESEND_MS: u64 = 350;
 /// repeat every 30 to 40 ms; the value between them is Inferred).
 const INTERACTION_REPEAT_GAP_MS: u64 = 250;
 
-/// The last open-world interaction request of a player: the client repeats it in each input until
+/// The last interaction request of a player: the client repeats it in each input until
 /// it ends the interaction, and retail answers each one once (retail 2026-09-18: one 3743 for a
 /// talk the client held 20 s; ours answered all 667 inputs). One interaction id can carry two
 /// kinds: an inn's open (70) and its check in (18) (retail `12a_msq_02_inntutorial`, 110.8 s and
@@ -660,6 +669,12 @@ pub struct WorldSettings {
     /// Tutorial sims: the beach every new character goes to (`start_beach`); `None`: a random
     /// one.
     pub start_beach: Option<StartBeach>,
+    /// How far the own state numbers of this world's players run ahead of their clients' input
+    /// counters, records (`own_state_lead`; [`OWN_STATE_LEAD_RETAIL`] or
+    /// [`OWN_STATE_LEAD_FREE`]). Each world holds its own: on 2026-12-14 one number for the
+    /// whole process let a test that built a sim world from the config renumber the players of
+    /// the other tests' worlds in the middle of their runs.
+    pub own_state_lead: u16,
 }
 
 /// Players for each thread of the bundle step: one more thread for every this many players, at
@@ -1247,6 +1262,11 @@ struct Player {
     social: social_states::PlayerSocial,
     /// The counters of its own gather state ([`GatherCounters`]).
     gathers: GatherCounters,
+    /// The impacts of its gather swings ([`gathering::GatherImpacts`]).
+    gather_impacts: gathering::GatherImpacts,
+    /// The capsule sizes that fit where its body stood in its last cage step
+    /// ([`cage::note_capsule_fits`]).
+    capsule_fits: nw_sim_core::cage_body::ControllerFits,
     /// Its turns of each cyclic gatherable whose gatherable shows in many states (a puzzle
     /// stone), by lowercase variant id: the state it sees is the turns modulo its states, from 0
     /// (retail `99c_msq_03_ancientbridge`: the first turn of a stone was its state 0, the third
@@ -2704,6 +2724,8 @@ impl SimWorld {
                 encumbrance,
             })
             .unwrap_or_default();
+        // The key whose input holds the block or aim pace ([`crate::camera::RightClick::of`]).
+        let right_click = crate::camera::RightClick::of(self.hand_stance(entity));
         let mut player = self.world.get_mut::<Player>(entity)?;
         let with_solids = player
             .solids
@@ -2781,7 +2803,9 @@ impl SimWorld {
                     player.slayer.settings(),
                     nw_sim_core::cage_runner::GAMEPAD_STRAFE_SETTING,
                 );
-            let Some(mut input) = crate::camera::track_input(record, seen, stick_strafes) else {
+            let Some(mut input) =
+                crate::camera::track_input(record, seen, stick_strafes, right_click)
+            else {
                 // Test builds only: a point-only input (`ClientInputMsg::position`) puts the body
                 // at its camera point in one step (a test's handoff, border crossing or resume).
                 #[cfg(any(test, feature = "test-util"))]
@@ -2878,7 +2902,11 @@ impl SimWorld {
                 &self.cage_runner,
                 (&combat, &self.content),
                 &mut player,
-                (record, own_state_counter(counter), input.character.dt_s),
+                (
+                    record,
+                    own_state_counter(self.settings.own_state_lead, counter),
+                    input.character.dt_s,
+                ),
                 (
                     body_turn_deg,
                     weapon.is_some_and(|weapon| weapon.drawn),
@@ -2960,6 +2988,10 @@ impl SimWorld {
                 .character
                 .intent
                 .toward_posture(player.tracked.posture(), player.slayer.desired_posture());
+            // The body jumps when the lists' jump action runs, not on the key ([`JUMP_ACTIONS`]).
+            input.character.intent.jump &= JUMP_ACTIONS
+                .iter()
+                .any(|action| self.cage_runner.runs(player.slayer.cage_state(), action));
             // A drawn weapon faces the camera: the body strafes, and the automatic step-up
             // climbs only what it moves into facing it ([`nw_sim_core::Character::set_faces_camera`]).
             player
@@ -2993,6 +3025,12 @@ impl SimWorld {
             player
                 .tracked
                 .set_sprint_180_root(self.cage_runner.sprint_180_root());
+            // A side reversal slides by the turn clip from the record its 180 starts
+            // ([`nw_sim_core::Character::set_sprint_180_turns`]).
+            let sprint_180_turns = nw_sim_core::cage_runner::SIDE_SPRINT_180_ACTIONS
+                .iter()
+                .any(|action| self.cage_runner.runs(player.slayer.cage_state(), action));
+            player.tracked.set_sprint_180_turns(sprint_180_turns);
             // The running fragments' `ForceStrafeNav`, `ForceWalk` and ability aim view hold the
             // body in the strafe, with no sprint, as the client's own ([`abilities::AbilityRun`]).
             // An ability's aim view holds the strafe as `ForceStrafeNav` does: the game's
@@ -3137,7 +3175,7 @@ impl SimWorld {
             self.walked_floor.walked(at);
         }
         if let Some(to) =
-            came_to_rest.filter(|_| members::own_state_lead() != OWN_STATE_LEAD_RETAIL)
+            came_to_rest.filter(|_| self.settings.own_state_lead != OWN_STATE_LEAD_RETAIL)
         {
             self.place_player(entity, to, None, Placement::Stand, now_ms);
         }
@@ -4142,7 +4180,7 @@ impl SimWorld {
             player: number,
             quest: def.id.clone(),
         };
-        let Some(quest) = ObjectiveRun::resume(Arc::clone(&def.tree), run, now_ms)
+        let Some(mut quest) = ObjectiveRun::resume(Arc::clone(&def.tree), run, now_ms)
             .map(|quest| quest.owned_by(owner))
         else {
             tracing::warn!(
@@ -4155,6 +4193,7 @@ impl SimWorld {
         let Some(entity) = self.player_by_number(number) else {
             return;
         };
+        let effects = quest.start_waiting_starts(now_ms);
         let tasks = quest.progress();
         // A finished quest's end states went out from the other sim; it does not join the
         // journal. One that waits for its turn-in goes on waiting.
@@ -4166,6 +4205,7 @@ impl SimWorld {
             run: quest,
             take: run.mission,
         });
+        self.quest_effects(number, effects, now_ms);
         if finished {
             self.complete_quest(number, &id);
             return;
@@ -5042,7 +5082,9 @@ impl SimWorld {
     /// The client of `connection` starts interaction `request` with the object it names `name`
     /// at `now_ms` (the use of a static entity, from its input): its tutorial answers a use of
     /// the chest; in the open world it is a talk to an NPC, the use of a crafting station, the
-    /// read of a lore note or a gather, by its kind, answered once per interaction.
+    /// read of a lore note or a gather, by its kind, answered once per interaction. The play log
+    /// gets one line per press, not one per input that repeats it (game VM 2026-12-13 to
+    /// 2026-12-17: 7,189 lines, one per input while a player held an interaction).
     pub fn interact(
         &mut self,
         connection: &ConnectionRef,
@@ -5050,108 +5092,105 @@ impl SimWorld {
         name: &[u8],
         now_ms: u64,
     ) {
-        let Some(number) = self
-            .by_connection
-            .get(connection)
-            .and_then(|entity| self.world.get::<Player>(*entity))
-            .map(|player| player.number)
-        else {
+        let Some(&entity) = self.by_connection.get(connection) else {
             return;
         };
-        tracing::info!(
-            target: PLAY_TARGET,
-            player = number,
-            kind = request.kind,
-            interaction = request.interaction,
-            name = %String::from_utf8_lossy(name),
-            object = ?request.target,
-            "interaction request"
-        );
-        self.stow_for_interaction(connection, &request);
-        let Some(tutorial) = self.tutorials.get_mut(&number) else {
-            let Some(&entity) = self.by_connection.get(connection) else {
-                return;
-            };
-            let Some(mut player) = self.world.get_mut::<Player>(entity) else {
-                return;
-            };
-            let asked = (request.kind, request.interaction);
-            let repeat = player
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+            return;
+        };
+        let number = player.number;
+        let asked = (request.kind, request.interaction);
+        let repeat = player
+            .last_interaction
+            .as_ref()
+            .is_some_and(|last| last.repeats(asked, now_ms));
+        let cancelled = repeat
+            && player
                 .last_interaction
                 .as_ref()
-                .is_some_and(|last| last.repeats(asked, now_ms));
-            let cancelled = repeat
-                && player
-                    .last_interaction
-                    .as_ref()
-                    .is_some_and(|last| last.cancelled);
-            player.last_interaction = Some(LastInteraction {
-                asked,
-                at_ms: now_ms,
-                cancelled,
-            });
-            if repeat {
-                return;
-            }
-            let tags = self
-                .content
-                .interact_tags
-                .of_interaction(request.target_entity, request.gatherable);
-            player.open_interaction =
-                (!tags.is_empty()).then(|| (request.interaction, tags.to_vec()));
-            self.mount_interaction(entity, now_ms);
-            match request.kind {
-                TALK_KIND => self.talk(entity, number, request, name, now_ms),
-                TOWN_BOARD_KIND => self.open_board(entity, number, request, name, now_ms),
-                WAR_BOARD_KIND => self.open_war_board(entity, number, request, name),
-                governance::GOVERNOR_DESK_KIND | town_projects::PLANNING_BOARD_KIND => {
-                    self.open_governor_desk(entity, number, request, name);
-                }
-                CRAFTING_STATION_KIND => self.open_station(entity, number, request),
-                LORE_KIND | ADD_TO_JOURNAL_KIND => {
-                    self.read_lore(entity, number, request, name, now_ms);
-                }
-                GATHER_KIND => {
-                    if !self.outpost_rush_portal_gather(entity, number, request, now_ms) {
-                        self.gather_open_world(entity, number, request, name, now_ms);
-                    }
-                }
-                WATER_GATHER_KIND => self.gather_water(number, request, now_ms),
-                LOOT_KIND => self.take_loot_bag(entity, number, request, now_ms),
-                REVIVE_PLAYER_KIND => self.revive_player(entity, number, request, name),
-                item_calls::OPEN_STORAGE_KIND => {
-                    if !self.open_outpost_rush_shed(entity, number, request, name) {
-                        self.open_storage(entity, number, request, name);
-                    }
-                }
-                economy::TRADING_POST_KIND => {
-                    self.open_trading_post(entity, number, request, name);
-                }
-                // Retail `99B_MSQ_02_meetgalahad`: the journal's video interaction is taken at
-                // once (3743 status 1); its interact tags count at the client's end after the
-                // video ([`Self::interaction_ended`]). Retail `sitting_and_lying_down`: a chair's
-                // interaction animation is taken with the same 3743 status 1 (kind 64).
-                PLAY_CINEMATIC_VIDEO_KIND | PLAY_INTERACTION_ANIMATION_KIND => {
-                    let accepted = gather_answer(number, request, INTERACTION_ACCEPTED, name);
-                    self.send_to(entity, &[accepted]);
-                }
-                kind => {
-                    if !self.outpost_rush_interaction(entity, number, request, name)
-                        && !self.outpost_rush_summoning(entity, number, request, name)
-                        && !self.travel_interaction(entity, number, request, name, now_ms)
-                        && !self.turret_interaction(entity, number, request, name, now_ms)
-                        && !self.instance_interaction(entity, number, request, name)
-                        && !self.capture_the_flag_interaction(entity, number, request, name)
-                        && !self.open_mount_screen(entity, number, request, name)
-                    {
-                        tracing::debug!(player = number, kind, "interaction of an unknown kind");
-                    }
-                }
-            }
+                .is_some_and(|last| last.cancelled);
+        player.last_interaction = Some(LastInteraction {
+            asked,
+            at_ms: now_ms,
+            cancelled,
+        });
+        if !repeat {
+            tracing::info!(
+                target: PLAY_TARGET,
+                player = number,
+                kind = request.kind,
+                interaction = request.interaction,
+                name = %String::from_utf8_lossy(name),
+                object = ?request.target,
+                "interaction request"
+            );
+        }
+        self.stow_for_interaction(connection, &request);
+        if let Some(tutorial) = self.tutorials.get_mut(&number) {
+            let orders = tutorial.interact(request, now_ms);
+            self.carry_out(number, orders, now_ms);
+            return;
+        }
+        if repeat {
+            return;
+        }
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
-        let orders = tutorial.interact(request, now_ms);
-        self.carry_out(number, orders, now_ms);
+        let tags = self
+            .content
+            .interact_tags
+            .of_interaction(request.target_entity, request.gatherable);
+        player.open_interaction = (!tags.is_empty()).then(|| (request.interaction, tags.to_vec()));
+        self.mount_interaction(entity, now_ms);
+        match request.kind {
+            TALK_KIND => self.talk(entity, number, request, name, now_ms),
+            TOWN_BOARD_KIND => self.open_board(entity, number, request, name, now_ms),
+            WAR_BOARD_KIND => self.open_war_board(entity, number, request, name),
+            governance::GOVERNOR_DESK_KIND | town_projects::PLANNING_BOARD_KIND => {
+                self.open_governor_desk(entity, number, request, name);
+            }
+            CRAFTING_STATION_KIND => self.open_station(entity, number, request),
+            LORE_KIND | ADD_TO_JOURNAL_KIND => {
+                self.read_lore(entity, number, request, name, now_ms);
+            }
+            GATHER_KIND => {
+                if !self.outpost_rush_portal_gather(entity, number, request, now_ms) {
+                    self.gather_open_world(entity, number, request, name, now_ms);
+                }
+            }
+            WATER_GATHER_KIND => self.gather_water(number, request, now_ms),
+            LOOT_KIND => self.take_loot_bag(entity, number, request, now_ms),
+            REVIVE_PLAYER_KIND => self.revive_player(entity, number, request, name),
+            item_calls::OPEN_STORAGE_KIND => {
+                if !self.open_outpost_rush_shed(entity, number, request, name) {
+                    self.open_storage(entity, number, request, name);
+                }
+            }
+            economy::TRADING_POST_KIND => {
+                self.open_trading_post(entity, number, request, name);
+            }
+            // Retail `99B_MSQ_02_meetgalahad`: the journal's video interaction is taken at
+            // once (3743 status 1); its interact tags count at the client's end after the
+            // video ([`Self::interaction_ended`]). Retail `sitting_and_lying_down`: a chair's
+            // interaction animation is taken with the same 3743 status 1 (kind 64).
+            PLAY_CINEMATIC_VIDEO_KIND | PLAY_INTERACTION_ANIMATION_KIND => {
+                let accepted = gather_answer(number, request, INTERACTION_ACCEPTED, name);
+                self.send_to(entity, &[accepted]);
+            }
+            kind => {
+                if !self.outpost_rush_interaction(entity, number, request, name)
+                    && !self.outpost_rush_summoning(entity, number, request, name)
+                    && !self.travel_interaction(entity, number, request, name, now_ms)
+                    && !self.turret_interaction(entity, number, request, name, now_ms)
+                    && !self.instance_interaction(entity, number, request, name)
+                    && !self.capture_the_flag_interaction(entity, number, request, name)
+                    && !self.open_mount_screen(entity, number, request, name)
+                {
+                    tracing::debug!(player = number, kind, "interaction of an unknown kind");
+                }
+            }
+        }
     }
 
     /// Answers a lookup call of `connection`'s player (streamer groups, waiting meta achievement
@@ -5867,7 +5906,12 @@ impl SimWorld {
     /// Moves the player's state on to its client's newest record at `now_ms` (server time
     /// `server_time`), and its slayer state with it: one step for each own state. The body is at
     /// `place` then: every ALC field of this state number is frozen in [`Player::state_snapshot`].
-    fn step_state(player: &mut Player, place: Position, now_ms: u64, server_time: u64) {
+    fn step_state(
+        player: &mut Player,
+        place: Position,
+        (now_ms, server_time): (u64, u64),
+        lead: u16,
+    ) {
         if let Some(counter) = player.input_counter {
             // The state's time is its record's on the client's clock, as retail stamps it.
             let record_time = player.input_clock_ms.map_or(server_time, |clock| {
@@ -5875,7 +5919,7 @@ impl SimWorld {
             });
             player.state_number = Some(StateNumber::after(
                 player.state_number,
-                own_state_counter(counter),
+                own_state_counter(lead, counter),
                 record_time,
             ));
         }
@@ -5898,12 +5942,18 @@ impl SimWorld {
         let mut cards: HashMap<u64, MobCard> = HashMap::new();
         // The state numbers and the actions move on to this tick: the own state and the players
         // who see it get the same, and the half tick sends that state again ([`remote_now`]).
+        let lead = self.settings.own_state_lead;
         for (mut player, body) in self
             .world
             .query::<(&mut Player, &Body)>()
             .iter_mut(&mut self.world)
         {
-            Self::step_state(&mut player, body.motion.position(), now_ms, server_time);
+            Self::step_state(
+                &mut player,
+                body.motion.position(),
+                (now_ms, server_time),
+                lead,
+            );
         }
         // Every player as the players who see it get it this tick: ours at the place of their
         // state's number ([`Player::state_place`]), then the ghosts' at theirs.
@@ -6482,6 +6532,8 @@ impl SimWorld {
                     game_events: game_event_log::GameEventLog::default(),
                     social: social_states::PlayerSocial::default(),
                     gathers: GatherCounters::default(),
+                    gather_impacts: gathering::GatherImpacts::default(),
+                    capsule_fits: nw_sim_core::cage_body::ControllerFits::default(),
                     cyclic_turns: arrival
                         .progression
                         .cyclic_turns
@@ -8152,10 +8204,9 @@ mod tests {
         const SPACING_M: f32 = 3.0;
         const BOOM_M: f32 = 4.0;
         const CAMERA_UP_M: f32 = 1.8;
-        let layout = nw_content::layout::repo_layout();
-        let (ground, _) =
-            nw_sim_core::player_level_ground(&layout, nw_world::dungeon_scripts::OPEN_WORLD_LEVEL)
-                .expect("the open world");
+        let (ground, _) = nw_sim_core::test_support::installed_player_ground(
+            nw_world::dungeon_scripts::OPEN_WORLD_LEVEL,
+        );
         let ground: Arc<dyn Ground + Send + Sync> = Arc::new(ground);
         let max_players = u32::try_from(PLAYERS + 1).expect("players");
         let mut world = world_with_spawns_in(settings(MANY, max_players), Vec::new());
@@ -8354,8 +8405,12 @@ mod tests {
             max_gm_spawn: MAX_GM_SPAWN,
             closed_queues: crate::config::ClosedQueues::default(),
             start_beach: Some(StartBeach::MonarchsBluffs),
+            own_state_lead: TEST_OWN_STATE_LEAD,
         }
     }
+
+    /// The own state lead of the test worlds ([`settings`]).
+    pub(super) const TEST_OWN_STATE_LEAD: u16 = OWN_STATE_LEAD_FREE;
 
     /// The GM spawn limit of the test worlds (the committed config's).
     pub(super) const MAX_GM_SPAWN: u32 = 50;
@@ -10403,6 +10458,114 @@ mod tests {
                 .expect("loadout");
             assert_eq!(drawn(&world), Some(MAIN_HAND_OPTION_1), "looking {looking}");
         }
+    }
+
+    /// Inputs that repeat one held interaction request (game VM 2026-12-13: a crafting station
+    /// held for about 2 s).
+    const HELD_INPUTS: u64 = 60;
+    /// The message of the play log line of an interaction press.
+    const INTERACTION_PLAY_LINE: &str = "message=interaction request";
+
+    /// The play log lines of the interaction presses of `who`: `request` held for
+    /// [`HELD_INPUTS`] inputs from `pressed_at`, then, after the client stopped asking and a
+    /// pause past [`INTERACTION_REPEAT_GAP_MS`], pressed again. Returns the lines after the held
+    /// press and after the second press, and every line written.
+    fn interaction_play_lines(
+        world: &mut SimWorld,
+        who: &ConnectionRef,
+        request: InteractionRequest,
+        pressed_at: u64,
+    ) -> (usize, usize, Vec<String>) {
+        let lines = Arc::new(crate::log_lines::Lines::default());
+        let count = |lines: &crate::log_lines::Lines| {
+            lines
+                .taken()
+                .iter()
+                .filter(|line| line.contains(INTERACTION_PLAY_LINE))
+                .count()
+        };
+        let (held, again) = tracing::subscriber::with_default(Arc::clone(&lines), || {
+            let mut now = pressed_at;
+            for _ in 0..HELD_INPUTS {
+                world.interact(who, request, &[], now);
+                now += crate::config::TICK_MS;
+            }
+            let held = count(&lines);
+            world.interaction_over(who, now);
+            now += INTERACTION_REPEAT_GAP_MS + crate::config::TICK_MS;
+            world.interact(who, request, &[], now);
+            (held, count(&lines))
+        });
+        (held, again, lines.taken())
+    }
+
+    #[test]
+    fn a_held_open_world_interaction_writes_one_play_line_per_press() {
+        let mut world = world();
+        let who = connection(1);
+        world
+            .admit(&admit_at(1, CELL_M / 2.0, true), NOW, SERVER_TIME)
+            .expect("admit");
+        let spawn_at = NOW + OWN_CARD_DELAY_MS;
+        tick(&mut world, spawn_at);
+        world.heard_from(&who);
+        let request = InteractionRequest {
+            target: [0x5b; nw_messages::wire::RAW_ID_LEN],
+            target_entity: STATION_ID,
+            interaction: 7,
+            kind: CRAFTING_STATION_KIND,
+            gatherable: None,
+        };
+        let (held, again, _) = interaction_play_lines(&mut world, &who, request, spawn_at);
+        assert_eq!(held, 1, "one line for the held press, not one per input");
+        assert_eq!(again, 2, "a new press after the pause gets its own line");
+    }
+
+    #[test]
+    fn a_held_tutorial_chest_writes_one_play_line_per_press_and_still_opens() {
+        let mut tutorial_settings = settings(MANY, MAX_PLAYERS);
+        tutorial_settings.level = TUTORIAL_LEVEL;
+        let mut world = SimWorld::new(
+            tutorial_settings,
+            WorldIds::random(0).expect("ids"),
+            Arc::new(NoGround),
+            slot("tut-1"),
+            encounter::tests::sailor_combat(),
+            Arc::new(PlayerContent {
+                kill_types: encounter::tests::kill_types(),
+                tutorial_quest: Some(encounter::tests::tree()),
+                ..PlayerContent::default()
+            }),
+        );
+        world.set_table(&table(&["sim-a"])).expect("table");
+        let who = connection(1);
+        let mut admit = admit_at(1, encounter::CHEST_AT.x, true);
+        admit.position = Point::from(encounter::CHEST_AT);
+        world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+        let spawn_at = NOW + OWN_CARD_DELAY_MS;
+        tick(&mut world, spawn_at);
+        world.heard_from(&who);
+        let mut target = [0; nw_messages::wire::RAW_ID_LEN];
+        target[..nw_content::ftue_entities::GDE_REF_PREFIX_LEN]
+            .copy_from_slice(&encounter::CHEST_PREFIX);
+        let request = InteractionRequest {
+            target,
+            target_entity: facet_of(&encounter::CHEST_PREFIX),
+            interaction: 7,
+            kind: 14,
+            gatherable: None,
+        };
+        let (held, again, lines) = interaction_play_lines(&mut world, &who, request, spawn_at);
+        assert_eq!(held, 1, "one line for the held press, not one per input");
+        assert_eq!(again, 2, "a new press after the pause gets its own line");
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("tutorial: the chest is opened"))
+                .count(),
+            1,
+            "the tutorial still takes the first press"
+        );
     }
 
     #[test]
@@ -13266,7 +13429,7 @@ mod tests {
         let first = tick(&mut world, NOW + 33);
         input_between_ticks(&mut world, COUNTER, NOW + 40);
         let half = world.states_now(NOW + 49).expect("states");
-        let [_, low] = own_state_counter(COUNTER).to_be_bytes();
+        let [_, low] = own_state_counter(TEST_OWN_STATE_LEAD, COUNTER).to_be_bytes();
         let before_input = remote_ids(&world, &half, &connection(2));
         assert_eq!(before_input.len(), 1, "the copy of the tick's state");
         assert_ne!(before_input, vec![low], "no new state at the half tick");
@@ -13614,9 +13777,9 @@ mod tests {
     fn own_states_take_the_number_of_the_newest_input_record_ahead_of_the_client() {
         // Retail newchar capture (243164 to 243197 ms): records 6497 and 6498 went together, and
         // the next own state was `0=62` (6498), skipping 6497; it repeated unchanged until the
-        // next record. Ours is that record's number [`OWN_STATE_LEAD`] ahead.
+        // next record. Ours is that record's number [`TEST_OWN_STATE_LEAD`] ahead.
         const RECORDS: [u16; 2] = [6497, 6498];
-        let own_id = own_state_counter(RECORDS[1]).to_be_bytes();
+        let own_id = own_state_counter(TEST_OWN_STATE_LEAD, RECORDS[1]).to_be_bytes();
         /// The ALC children of the number and time (sailor-movement note).
         const ID_REL: usize = 0;
         const TIME_REL: usize = 1;
@@ -13668,7 +13831,7 @@ mod tests {
         let later = tick(&mut world, NOW + 99);
         assert_eq!(
             stamp_of(&world, &later).0,
-            own_state_counter(RECORDS[1] + 1).to_be_bytes(),
+            own_state_counter(TEST_OWN_STATE_LEAD, RECORDS[1] + 1).to_be_bytes(),
             "the next record's"
         );
     }
@@ -13848,17 +14011,21 @@ mod tests {
         let spawned = NOW + OWN_CARD_DELAY_MS;
         let card = tick(&mut world, spawned);
         let first = alc_children(&states_of(&world, &card.messages, &a, 1));
-        let [_, newest] = own_state_counter(BEFORE_SPAWN[0]).to_be_bytes();
+        let [_, newest] = own_state_counter(TEST_OWN_STATE_LEAD, BEFORE_SPAWN[0]).to_be_bytes();
         assert!(first.contains(&(ID_REL, vec![newest])), "{first:?}");
-        assert!(first.contains(&(
-            STARTED_IN,
-            own_state_counter(BEFORE_SPAWN[1]).to_be_bytes().to_vec()
-        )));
+        assert!(
+            first.contains(&(
+                STARTED_IN,
+                own_state_counter(TEST_OWN_STATE_LEAD, BEFORE_SPAWN[1])
+                    .to_be_bytes()
+                    .to_vec()
+            ))
+        );
         let next = camera_record(NEXT, at, view, [0.0; 2], &standing(), &standing());
         let _ = world.move_from_input(&a, &[next], spawned + 33);
         let later = tick(&mut world, spawned + 33);
         let own = alc_children(&states_of(&world, &later.messages, &a, 1));
-        let [_, next_id] = own_state_counter(NEXT).to_be_bytes();
+        let [_, next_id] = own_state_counter(TEST_OWN_STATE_LEAD, NEXT).to_be_bytes();
         assert!(own.contains(&(ID_REL, vec![next_id])), "{own:?}");
         assert!(
             own.contains(&(SEQUENCE_TIME_REL, vec![0x83])),
@@ -13889,6 +14056,183 @@ mod tests {
     ) {
         world.cage_runner = Arc::new(super::player_runner(&data));
         world.combat.data = data;
+    }
+
+    /// A world of the player script runner over `data`, with the gatherables `gatherables` and
+    /// the tool efficiencies of `tables`: player 1 is in the world with the pick in its mining
+    /// tool slot and a node of each gatherable of `nodes` at its place. Its connection and
+    /// entity.
+    #[cfg(feature = "local-data")]
+    fn pick_holder_world(
+        data: nw_content::combat::CombatData,
+        tables: &nw_content::generated::Tables,
+        gatherables: nw_content::gathering::Gatherables,
+        nodes: &[&str],
+    ) -> (SimWorld, ConnectionRef, Entity) {
+        let mut world = runner_world_over(data);
+        world.content = Arc::new(PlayerContent {
+            kits: gear::tests::kits_with(&[(gathering::tests::PICK, "EquippableTool+Axe+PickAxe")]),
+            gatherables,
+            tools: nw_content::gathering::ToolEfficiencies::from_tables(tables),
+            ..PlayerContent::default()
+        });
+        // A backstory gives the player its gear, so the pick can go in the tool slot.
+        let mut admit = admit_at(1, 0.0, true);
+        admit.backstory = Some(gear::tests::BACKSTORY.to_owned());
+        world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+        let a = connection(1);
+        let entity = world.by_connection[&a];
+        // In the world already, as `join` puts a player.
+        world
+            .world
+            .get_mut::<Vitals>(entity)
+            .expect("vitals")
+            .spawned = true;
+        gathering::tests::place_nodes(&mut world, 1, nodes);
+        let pick = world
+            .content
+            .kits
+            .item(gathering::tests::PICK)
+            .cloned()
+            .expect("pick");
+        let mining_slot = gathering::tradeskill_tool_slot("Mining").expect("tool slot");
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.gear.as_mut().expect("gear").renew(
+                &pick,
+                (1, mining_slot),
+                0,
+                ItemReason::GmGive,
+            );
+        }
+        (world, a, entity)
+    }
+
+    /// A mining gather of a vein whose `WaitForImpact` is true ends at the first impact of the
+    /// pick's swing after its work, not when its work is done: the runner plays the pick's
+    /// `Gather` (2H, 1,733 ms, its `GatherMomentOfImpact` from 867 ms, again from 1,700 ms), so
+    /// its impacts come one swing apart from 0.867 s after the gather's start (retail
+    /// `gathering_S-M-L_orichalcum_nodes`: 7.648 and 9.369 s for 6.587 and 8.525 s of work).
+    /// Discord report: an iron pick at 215% stuttered and the player stayed crouched; the
+    /// gather ended in the middle of a swing.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_mining_gather_that_waits_for_impact_ends_at_the_swing_s_impact() {
+        use nw_messages::ClientActivity;
+        use nw_messages::client_input::GATHER_KIND;
+        const FIRST: u16 = 40;
+        const FRAME_MS: u64 = 33;
+        const NODE_TARGET: u8 = 0x5b;
+        /// The pick's first impact after the gather's start, its swing's repeat (the
+        /// transition's start) and its fragment's length, ms.
+        const FIRST_IMPACT_MS: u64 = 867;
+        const SWING_MS: u64 = 1_700;
+        const FRAGMENT_MS: u64 = 1_733;
+        let layout = nw_content::layout::repo_layout();
+        let bundle = nw_content::ContentBundle::load(&layout).expect("bundle");
+        let rows = crate::config::tests::committed().combat.rows();
+        let data = nw_content::combat::CombatData::from_tables(&bundle.tables, &rows)
+            .expect("combat")
+            .with_player_attacks(crate::combat::test_support::test_player_attacks());
+        let gatherables = nw_content::gathering::Gatherables::from_tables(&bundle.tables);
+        let vein = gatherables
+            .iter()
+            .filter(|gatherable| {
+                !gatherable.by_hand
+                    && gatherable.action.as_deref() == Some("Mining")
+                    && gatherable.fragment.is_none()
+                    && !gatherable.loot_container
+                    && gatherable.game_event.is_none()
+                    && gatherables
+                        .ends_at_impact(nw_formats::objectstream::lowercase_crc32(&gatherable.id))
+            })
+            .map(|gatherable| gatherable.id.clone())
+            .min()
+            .expect("a vein that waits for impact");
+        let (mut world, a, entity) = pick_holder_world(data, &bundle.tables, gatherables, &[&vein]);
+        let _ = world.ask_interaction(&a, Some(GATHER_KIND));
+        let request = InteractionRequest {
+            target: [NODE_TARGET; nw_messages::wire::RAW_ID_LEN],
+            target_entity: u64::from(NODE_TARGET),
+            interaction: u64::from(NODE_TARGET),
+            kind: GATHER_KIND,
+            gatherable: Some(nw_formats::objectstream::lowercase_crc32(&vein)),
+        };
+        world.gather_open_world(entity, 1, request, &[], NOW);
+        let work_end_ms = world
+            .open_gathers
+            .first()
+            .expect("the gather runs")
+            .end_ms();
+        let at = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        let view = LookDir {
+            yaw: 0.0,
+            pitch: 0.3,
+        };
+        let mut now = NOW;
+        let mut before = standing();
+        let mut counter = FIRST;
+        let mut impacts: Vec<u64> = Vec::new();
+        while !world.open_gathers.is_empty() {
+            assert!(
+                now <= work_end_ms + 2 * FRAGMENT_MS,
+                "the gather ends within a swing of its work"
+            );
+            let activity = if counter == FIRST {
+                ClientActivity::Interaction
+            } else {
+                ClientActivity::Gathering
+            };
+            let controls = standing().with_activity(activity);
+            let record = camera_record(counter, at, view, [0.0; 2], &controls, &before);
+            before = controls;
+            let _ = world.move_from_input(&a, &[record], now);
+            let impact = world
+                .world
+                .get::<Player>(entity)
+                .and_then(|player| player.gather_impacts.last_start_ms());
+            if let Some(impact) = impact
+                && impacts.last() != Some(&impact)
+            {
+                impacts.push(impact);
+            }
+            now += FRAME_MS;
+            counter += 1;
+            let _ = tick(&mut world, now);
+        }
+        let first = *impacts.first().expect("the swing has impacts");
+        assert!(
+            (NOW + FIRST_IMPACT_MS - FRAME_MS..=NOW + FIRST_IMPACT_MS + FRAME_MS).contains(&first),
+            "first impact at {} ms",
+            first - NOW
+        );
+        assert!(
+            impacts
+                .windows(2)
+                .all(|pair| (SWING_MS..=FRAGMENT_MS + FRAME_MS).contains(&(pair[1] - pair[0]))),
+            "one impact a swing: {impacts:?}"
+        );
+        let impact_after_work = impacts
+            .iter()
+            .copied()
+            .find(|impact| *impact >= work_end_ms)
+            .expect("an impact after the work");
+        assert!(
+            impact_after_work - work_end_ms > FRAME_MS,
+            "the vein's work ends between two impacts, so the work alone would end it sooner"
+        );
+        assert!(
+            (impact_after_work..=impact_after_work + FRAME_MS).contains(&now),
+            "ended at {} ms, work done at {} ms, impact at {} ms",
+            now - NOW,
+            work_end_ms - NOW,
+            impact_after_work - NOW
+        );
     }
 
     /// [`runner_world`] over the combat data `data` (its weapon and stance rows).
@@ -14142,7 +14486,6 @@ mod tests {
     #[cfg(feature = "local-data")]
     #[test]
     fn the_runner_plays_the_retail_gather_and_station_sequences_from_the_game_data() {
-        use nw_content::gathering::ToolEfficiencies;
         use nw_messages::ClientActivity;
         use nw_messages::client_input::{CRAFTING_STATION_KIND, GATHER_KIND};
         /// The retail sequences (`player-sequences.json`).
@@ -14213,49 +14556,12 @@ mod tests {
                          open: &dyn Fn(&mut SimWorld, Entity),
                          activity: &dyn Fn(u16) -> ClientActivity|
          -> Vec<u64> {
-            let mut world = runner_world_over(data.clone());
-            world.content = Arc::new(PlayerContent {
-                kits: gear::tests::kits_with(&[(
-                    gathering::tests::PICK,
-                    "EquippableTool+Axe+PickAxe",
-                )]),
-                gatherables: gatherables.clone(),
-                tools: ToolEfficiencies::from_tables(&bundle.tables),
-                ..PlayerContent::default()
-            });
-            // A backstory gives the player its gear, so the pick can go in the tool slot.
-            let mut admit = admit_at(1, 0.0, true);
-            admit.backstory = Some(gear::tests::BACKSTORY.to_owned());
-            world.admit(&admit, NOW, SERVER_TIME).expect("admit");
-            let a = connection(1);
-            let entity = world.by_connection[&a];
-            // In the world already, as `join` puts a player.
-            world
-                .world
-                .get_mut::<Vitals>(entity)
-                .expect("vitals")
-                .spawned = true;
-            gathering::tests::place_nodes(
-                &mut world,
-                1,
+            let (mut world, a, entity) = pick_holder_world(
+                data.clone(),
+                &bundle.tables,
+                gatherables.clone(),
                 &[&vein, &by_hand, &handpicked, &pondered],
             );
-            let pick = world
-                .content
-                .kits
-                .item(gathering::tests::PICK)
-                .cloned()
-                .expect("pick");
-            let mining_slot = gathering::tradeskill_tool_slot("Mining").expect("tool slot");
-            {
-                let mut player = world.world.get_mut::<Player>(entity).expect("player");
-                player.gear.as_mut().expect("gear").renew(
-                    &pick,
-                    (1, mining_slot),
-                    0,
-                    ItemReason::GmGive,
-                );
-            }
             let _ = world.ask_interaction(&a, Some(kind));
             open(&mut world, entity);
             let at = world

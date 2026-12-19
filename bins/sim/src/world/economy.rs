@@ -970,18 +970,27 @@ impl SimWorld {
         request: InteractionRequest,
         name: &[u8],
     ) {
-        let outpost = self
+        let at = self
             .world
             .get::<Body>(entity)
-            .map(|body| body.motion.position())
-            .and_then(|at| self.content.settlements.nearest(at.x, at.y));
+            .map(|body| body.motion.position());
+        let outpost = at.and_then(|at| self.content.settlements.nearest(at.x, at.y));
         let Some(player) = self.world.get::<Player>(entity) else {
             return;
         };
         let connection = player.connection.clone();
         let Some(outpost) = outpost else {
             self.economy.posts.remove(&number);
-            tracing::debug!(player = number, "trading post far from every settlement");
+            // Its orders fail with `InvalidOutpost` (a Discord report): the place shows whether
+            // the server held the body away from the client's.
+            let closest = at.and_then(|at| self.content.settlements.closest(at.x, at.y));
+            tracing::warn!(
+                player = number,
+                ?at,
+                ?closest,
+                reach_m = crate::trading_post::SETTLEMENT_REACH_M,
+                "trading post far from every settlement"
+            );
             let refusal = gather_answer(number, request, INTERACTION_REFUSED, &[]);
             send_now(&mut self.combat_messages, &connection, &[refusal]);
             return;
@@ -1017,6 +1026,7 @@ impl SimWorld {
             return;
         };
         let Some(&outpost) = self.economy.posts.get(&number) else {
+            tracing::warn!(player = number, "order with no trading post open");
             return refused(self, failure::INVALID_OUTPOST);
         };
         let content = Arc::clone(&self.content);

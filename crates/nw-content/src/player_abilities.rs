@@ -97,7 +97,13 @@ impl FragmentTransition {
     /// Whether it is on `since_start_ms` after its fragment started: from its start to its end,
     /// or while the fragment plays when it has no end.
     pub fn on_at(&self, since_start_ms: u64) -> bool {
-        clip_on(self.start_ms, self.end_ms, since_start_ms)
+        self.on_from(self.start_ms, since_start_ms)
+    }
+
+    /// [`FragmentTransition::on_at`] for a start of `start_ms` in place of its own: a client
+    /// marker that opens it.
+    pub fn on_from(&self, start_ms: u64, since_start_ms: u64) -> bool {
+        clip_on(start_ms, self.end_ms, since_start_ms)
     }
 }
 
@@ -533,20 +539,6 @@ pub struct AbilityList {
 }
 
 impl AbilityList {
-    /// The tag group (any case) named `name`.
-    pub fn tag_group(&self, name: &str) -> Option<&TagGroup> {
-        self.tag_groups
-            .iter()
-            .find(|group| group.name.eq_ignore_ascii_case(name))
-    }
-
-    /// The tag group that holds tag `tag` (any case).
-    pub fn group_of_tag(&self, tag: &str) -> Option<&TagGroup> {
-        self.tag_groups
-            .iter()
-            .find(|group| group.tags.iter().any(|own| own.eq_ignore_ascii_case(tag)))
-    }
-
     /// An entry of the fragment `name` (any case): the first the table holds. Its name, scopes
     /// and presence are those of every entry; [`AbilityList::fragment_for`] gives the entry that
     /// plays.

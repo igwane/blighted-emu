@@ -704,6 +704,11 @@ impl TrackedBody {
         self.character.set_sprint_180_root(root);
     }
 
+    /// Whether the runner plays a side sprint 180 ([`Character::set_sprint_180_turns`]).
+    pub const fn set_sprint_180_turns(&mut self, turns: bool) {
+        self.character.set_sprint_180_turns(turns);
+    }
+
     /// The way the body's traversal detection looks
     /// ([`crate::traversal::TraversalFacts::ahead`], [`Character::traversal_way`]).
     pub const fn traversal_way(&self) -> [f32; 2] {
@@ -796,13 +801,6 @@ impl TrackedBody {
     /// The shape of its capsule now ([`Character::capsule_shape`]).
     pub const fn capsule_shape(&self) -> CapsuleShape {
         self.character.capsule_shape()
-    }
-
-    /// Whether it falls and is not in a jump or a swim.
-    pub const fn is_falling(&self) -> bool {
-        !self.character.is_grounded()
-            && !self.character.is_jumping()
-            && !self.character.is_swimming()
     }
 
     /// The server puts it at `at` (a spawn, a teleport, a push): it stands there.

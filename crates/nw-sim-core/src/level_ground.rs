@@ -437,9 +437,8 @@ mod tests {
             (10072.411, 9146.087, 560.081, "house roof, 21:09:57.170"),
         ];
         const BESIDE_THE_LEDGE: (f32, f32, f32) = (10074.851, 9144.617, 560.537);
-        let layout = nw_content::layout::repo_layout();
-        let (ground, _) = player_level_ground(&layout, nw_content::layout::OPEN_WORLD_LEVEL)
-            .expect("the open world");
+        let (ground, _) =
+            crate::test_support::installed_player_ground(nw_content::layout::OPEN_WORLD_LEVEL);
         let rest = |x: f32, y: f32, z: f32| {
             ground
                 .round_floor_at(x, y, z, PLAYER_RADIUS_M, STEP_UP_M)
@@ -595,9 +594,8 @@ mod tests {
         ];
         /// The record where the client stopped at the edge, and its place.
         const CLIENT_STOP: (usize, [f32; 2]) = (7, [9176.456, 9408.554]);
-        let layout = nw_content::layout::repo_layout();
-        let (ground, _) = player_level_ground(&layout, nw_content::layout::OPEN_WORLD_LEVEL)
-            .expect("the open world");
+        let (ground, _) =
+            crate::test_support::installed_player_ground(nw_content::layout::OPEN_WORLD_LEVEL);
         let mut character = Character::new(START);
         for (record, (right, yaw)) in RECORDS.into_iter().enumerate() {
             character.step(

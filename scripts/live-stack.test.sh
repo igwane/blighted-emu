@@ -3,6 +3,14 @@
 # Tests for live-stack.sh: it starts nothing when a file, a program or NW_GAME_DIR is missing.
 set -euo pipefail
 
+# The fake-stack sections run the stack in its own session with setsid and manage it by
+# process group; both are Linux-only. Skip where setsid is missing so the suite passes on
+# non-Linux dev machines; Linux CI still covers it.
+if ! command -v setsid >/dev/null 2>&1; then
+  echo "SKIP: live-stack tests need setsid (and process groups), which are not available here"
+  exit 0
+fi
+
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly STACK_SCRIPT="$SCRIPT_DIR/live-stack.sh"
 readonly EXIT_USAGE=2
