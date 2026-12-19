@@ -18,11 +18,19 @@ struct Cli {
     /// Configuration file. The world database password comes from the variable it names.
     #[arg(long, default_value = DEFAULT_CONFIG)]
     config: PathBuf,
+    /// Prepare (or validate and reuse) the local dictionary cache, then exit; no DB or NATS.
+    #[arg(long)]
+    prepare_profanity_cache: bool,
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match social::run::serve(&cli.config) {
+    let result = if cli.prepare_profanity_cache {
+        social::run::prepare_profanity_cache(&cli.config)
+    } else {
+        social::run::serve(&cli.config)
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error}");

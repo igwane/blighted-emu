@@ -12,7 +12,7 @@
 //! Ctrl-C the loop stops and the store task writes what waits before the service ends.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use metrics_exporter_prometheus::PrometheusBuilder;
@@ -32,7 +32,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::config::{SocialConfig, SocialConfigError, load_social_config};
-use crate::lists::{profanity_filter, saved_icons};
+use crate::lists::{cached_profanity_filter, saved_icons};
 
 /// Deliveries that may wait for NATS.
 const OUTPUT_QUEUE: usize = 1024;
@@ -95,6 +95,9 @@ pub enum RunError {
     /// The profanity lists cannot be read.
     #[error("profanity lists: {0}")]
     Lists(#[from] PakError),
+    /// The standalone cache preparation command could not persist its result.
+    #[error("could not persist profanity cache at {}", .0.display())]
+    CacheNotPersisted(PathBuf),
     /// The pinned client build cannot be read.
     #[error("client build: {0}")]
     ClientBuild(#[source] nw_common::config::ConfigError),
@@ -175,6 +178,22 @@ fn secret(name: &str) -> Result<String, RunError> {
         .ok_or_else(|| RunError::MissingSecret(name.to_owned()))
 }
 
+/// Prepare the persistent profanity cache without opening a database or joining NATS.
+///
+/// # Errors
+///
+/// Returns [`RunError`] if the configuration, logging, archive scan or cache write fails.
+pub fn prepare_profanity_cache(config_path: &Path) -> Result<(), RunError> {
+    let config = load_social_config(config_path)?;
+    let _log_flush = init_logging(&config.log_filter)?;
+    let cached = cached_profanity_filter(&config.game_dir, &config.profanity_cache)?;
+    if !cached.persisted {
+        return Err(RunError::CacheNotPersisted(config.profanity_cache));
+    }
+    tracing::info!(words = cached.filter.len(), "profanity cache ready");
+    Ok(())
+}
+
 /// Runs `social` until Ctrl-C.
 ///
 /// # Errors
@@ -199,7 +218,7 @@ pub fn serve(config_path: &Path) -> Result<(), RunError> {
         })
         .transpose()?;
     let _log_flush = init_logging(&config.log_filter)?;
-    let filter = profanity_filter(&config.game_dir)?;
+    let filter = cached_profanity_filter(&config.game_dir, &config.profanity_cache)?.filter;
     tracing::info!(words = filter.len(), "profanity lists read");
     let territory_names = territory_names(&config.client_build_config)?;
     tracing::info!(territories = territory_names.len(), "territory names read");

@@ -14,6 +14,13 @@ pub const SOCIAL_ENV_PREFIX: &str = "NW_SOCIAL_";
 /// The default time between two reads of the changed privacy settings.
 pub const DEFAULT_PRIVACY_POLL_MS: u64 = 5000;
 
+/// The local cache file for the extracted chat dictionaries.
+pub const DEFAULT_PROFANITY_CACHE: &str = "local-data/cache/social/profanity-v1.json";
+
+fn default_profanity_cache() -> PathBuf {
+    PathBuf::from(DEFAULT_PROFANITY_CACHE)
+}
+
 const fn default_privacy_poll_ms() -> u64 {
     DEFAULT_PRIVACY_POLL_MS
 }
@@ -32,6 +39,9 @@ pub struct SocialConfig {
     pub world_database_password_env: String,
     /// The game install whose paks hold the profanity lists (`dictionary/*/profanity.csv`).
     pub game_dir: PathBuf,
+    /// Local persistent cache of the game's profanity dictionaries, not committed to Git.
+    #[serde(default = "default_profanity_cache")]
+    pub profanity_cache: PathBuf,
     /// The pinned client build file: it names the content folder of the territory names
     /// (`services/territory-names.json`, `content-tool territory-names`).
     pub client_build_config: PathBuf,
@@ -178,6 +188,7 @@ mod tests {
         let config = committed();
         assert!(config.voice.is_none(), "no voice service by default");
         assert!(config.heartbeat_misses > 0);
+        assert_eq!(config.profanity_cache, PathBuf::from(DEFAULT_PROFANITY_CACHE));
     }
 
     #[test]
