@@ -162,7 +162,7 @@ pub(crate) mod tests {
         assert_eq!(config.house_level_reqs, [15, 35, 55, 55, 55]);
         assert_eq!(config.transmog_own_all, Some(true));
         assert_eq!(config.datatable_overrides.len(), 12);
-        assert_eq!(config.schedule_overrides.len(), 13);
+        assert_eq!(config.schedule_overrides.len(), 14);
         assert_eq!(config.red_button.traffic_mitigation_disabled, Some(false));
         assert_eq!(config.twitch_system, Some(false));
         assert_eq!(config.game_modes.matchmaking_modes.len(), 6);

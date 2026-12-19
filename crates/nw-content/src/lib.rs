@@ -40,6 +40,7 @@ pub mod fragment_states;
 pub mod ftue_entities;
 pub mod game_mode_rewards;
 pub mod gameplay_config;
+pub mod igw_events;
 pub mod gathering;
 pub mod ids;
 pub mod instances;

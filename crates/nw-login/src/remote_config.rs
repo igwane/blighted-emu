@@ -18,7 +18,7 @@ use serde_json::{Map, Value};
 
 use crate::config::EdgeConfig;
 use crate::game::CLUSTER_ID;
-use crate::s3::{S3Objects, s3_router};
+use crate::s3::{LiveS3Objects, S3Objects, s3_router};
 
 /// The two applications the client reads.
 pub const APPLICATIONS: [&str; 2] = ["public", "publicGameplay"];
@@ -293,6 +293,11 @@ impl RemoteConfigSets {
         Ok(Self {
             objects: S3Objects::new(objects),
         })
+    }
+
+    /// A live copy of the validated configuration sets, for scoped runtime overrides.
+    pub fn live_objects(&self) -> LiveS3Objects {
+        LiveS3Objects::new(self.objects.clone())
     }
 
     /// The body of an object, if it exists.

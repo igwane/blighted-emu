@@ -1125,6 +1125,7 @@ async fn serve_async(
     let _live_settings = crate::igw_live_settings::watch(
         config.world_id, config.sim_id.to_string(), config.logging_mining_duration_percent,
     );
+    let _events = crate::igw_events::watch(config.world_id.to_string(), config.sim_id.to_string());
     let settings = LoopSettings {
         sim_id: config.sim_id.clone(),
         world_id: config.world_id,

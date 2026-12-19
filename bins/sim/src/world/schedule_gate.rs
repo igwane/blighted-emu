@@ -32,6 +32,9 @@ impl SimWorld {
     /// Whether schedule `id` (any case) is open at `now_ms` (Unix ms): by the game data and the remote
     /// config, or by a game master's opening on this sim.
     pub(super) fn schedule_open(&self, id: &str, now_ms: u64) -> bool {
+        if let Some(value) = crate::igw_events::override_of(id) {
+            return value.active(now_ms);
+        }
         self.content.schedules.is_open(id, now_ms)
             || self
                 .schedule_openings
@@ -43,6 +46,9 @@ impl SimWorld {
     /// a schedule that limits nothing ([`nw_content::schedules::Schedules::is_limited`], the
     /// cooldown schedules), else while the schedule is open.
     pub(super) fn schedule_admits(&self, id: &str, now_ms: u64) -> bool {
+        if let Some(value) = crate::igw_events::override_of(id) {
+            return value.active(now_ms);
+        }
         !self.content.schedules.is_limited(id) || self.schedule_open(id, now_ms)
     }
 
@@ -61,6 +67,10 @@ impl SimWorld {
     /// The `!schedule` answer: schedule `id` is open on this sim for `hours` from `now_ms` (Unix ms; 0:
     /// the game master's opening is taken back), and whether it is open now.
     pub(super) fn open_schedule(&mut self, id: &str, hours: u64, now_ms: u64) -> String {
+        if let Some(value) = crate::igw_events::override_of(id) {
+            let state = if value.active(now_ms) { "open" } else { "closed" };
+            return format!("schedule {id} is {state}; managed by live event settings");
+        }
         let key = id.to_lowercase();
         if hours == 0 {
             self.schedule_openings.remove(&key);

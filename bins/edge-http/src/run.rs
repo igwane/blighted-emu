@@ -36,7 +36,7 @@ use nw_login::names::{NameError, normalize_username};
 use nw_login::password::{PasswordError, PasswordHasher};
 use nw_login::pg::{PgAccounts, PgCharacters};
 use nw_login::region_ping::plain_router;
-use nw_login::remote_config::{RemoteConfigError, RemoteConfigSets, remote_config_router};
+use nw_login::remote_config::{RemoteConfigError, RemoteConfigSets};
 use nw_login::secrets::{SecretError, Secrets, load_database_passwords, load_secrets};
 use nw_login::store::StoreError;
 use nw_login::valkey::Valkey;
@@ -414,7 +414,7 @@ async fn serve_async(
         store,
         Arc::new(config.shop.clone()),
         config.analytics.clone(),
-        remote_config_router(remote_config),
+        crate::igw_events::router(&config, remote_config),
         cms.routers(),
         config.voice.clone(),
     );

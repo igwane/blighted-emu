@@ -63,6 +63,49 @@
         </table>
         <p class="hint">Changes are read every two seconds on this host. Existing gathers keep the timing they started with.</p>
       </section>
+      <section class="game-panel" aria-label="World events">
+        <h2>World events <span id="events-summary" class="status">—</span></h2>
+        <p class="hint">Set the calendar for this world. Edge publishes it to game clients; sims apply the schedule gates live. Visual decorations depend on client support.</p>
+        <form class="gm market-manager-form" id="events-form">
+          <div class="market-settings">
+            <label for="event-id">Event</label>
+            <select id="event-id" disabled></select>
+            <span>Saved state</span><strong id="event-state">—</strong>
+            <label for="event-start">Start (local time)</label>
+            <input id="event-start" type="datetime-local" disabled>
+            <label for="event-end">End (local time)</label>
+            <input id="event-end" type="datetime-local" disabled>
+            <label for="event-hours">Start now for (hours)</label>
+            <input id="event-hours" type="number" min="1" max="8760" step="1" value="24" disabled>
+            <label for="event-reason">Audit reason</label>
+            <input class="wide" id="event-reason" maxlength="500" required placeholder="e.g. winter event test" disabled>
+          </div>
+          <div class="market-actions">
+            <button type="submit" id="event-save" disabled>Save window</button>
+            <button type="button" id="event-start-now" disabled>Start now</button>
+            <button type="button" id="event-stop" class="danger" disabled>Stop event</button>
+            <button type="button" id="event-default" disabled>Use base schedule</button>
+            <button type="button" id="event-refresh">Refresh</button>
+          </div>
+        </form>
+        <p id="event-message" class="status" role="status">Reading calendar…</p>
+        <div class="table-scroll">
+          <table class="grid">
+            <thead><tr><th>Event</th><th>Effective window (local time)</th><th>Saved state</th></tr></thead>
+            <tbody id="events-list"></tbody>
+          </table>
+        </div>
+      </section>
+      <section class="game-panel" aria-label="Event calendar acknowledgements">
+        <h2>Event delivery</h2>
+        <div class="table-scroll">
+          <table class="grid">
+            <thead><tr><th>Component</th><th>Calendar</th><th>Last seen</th></tr></thead>
+            <tbody id="event-components"><tr><td colspan="3">Waiting for acknowledgements…</td></tr></tbody>
+          </table>
+        </div>
+        <p class="hint">A confirmation means a server component has loaded the saved calendar, not that a game client has displayed the event. Clients read the next remote-config poll; reconnect if needed.</p>
+      </section>
       <section class="game-panel" aria-label="Other settings">
         <h2>Other settings</h2>
         <p class="hint">Only explicitly supported gameplay settings can be changed live. Network endpoints, database connections, credentials and world topology remain outside this editor.</p>
@@ -70,5 +113,6 @@
     </div>
   </main>
   <script type="module" src="/web/settings-page.js"></script>
+  <script type="module" src="/web/event-settings.js"></script>
 </body>
 </html>
